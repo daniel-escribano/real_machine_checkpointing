@@ -20,7 +20,9 @@ OUT_BASE="${OUT_BASE:-$HOME/TFM/m5out}"
 # la glibc elige en el arranque (IFUNC) las variantes de memcpy, strlen...
 # segun la CPU; estas capacidades se ocultan para que elija las rutas SSE2,
 # que gem5 SE si implementa.
-RMC_NOAVX_TUNABLES="glibc.cpu.hwcaps=-SSE4_2,-SSE4_1,-SSSE3,-AVX,-AVX2,-AVX512F,-AVX_Usable,-AVX2_Usable,-AVX512F_Usable,-AVX_Fast_Unaligned_Load"
+# -ERMS: el CPUID de gem5 no anuncia ERMS; sin ocultarlo, glibc resuelve las variantes
+# `_erms` (rep stos/movs), que gem5 simula a 4 uops por elemento (abc: +156 % de IPC).
+RMC_NOAVX_TUNABLES="glibc.cpu.hwcaps=-SSE4_2,-SSE4_1,-SSSE3,-AVX,-AVX2,-AVX512F,-AVX_Usable,-AVX2_Usable,-AVX512F_Usable,-AVX_Fast_Unaligned_Load,-ERMS"
 
 # Message convention (same as the C code):  [component] LEVEL: message
 #   log_info  no level label     log_warn  "WARN: "
