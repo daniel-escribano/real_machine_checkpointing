@@ -78,24 +78,31 @@ bench_missing() {
 # Docker), asi que solo se usa el nombre del ejecutable: runcpu lo copia al
 # directorio de ejecucion.
 _bench_from_speccmds() {
-    local f=$1 line i stdin t
+    local f=$1 line i stdin t n=0 out=""
     local -a tok
     [ -f "$f" ] || return 1
+    # BENCH_INV (1..N): invocacion de speccmds.cmd a usar (por defecto la 1);
+    # BENCH_NINV = cuantas hay; BENCH_WORKLOAD = nombre de su salida (-o)
+    BENCH_NINV=$(grep -c -E '^-[oie] ' "$f")
     while IFS= read -r line || [ -n "$line" ]; do
         read -r -a tok <<< "$line"
         [ ${#tok[@]} -eq 0 ] && continue
         case "${tok[0]}" in
             \#*|-N|-C|-E|-r|-u|-U|-S|-c|-b|-a|-w|-x|-p|-f|-k|-B|-Z) continue ;;
         esac
-        i=0; stdin=""
+        i=0; stdin=""; out=""
         while [ $i -lt ${#tok[@]} ]; do
             case "${tok[$i]}" in
                 -i) stdin=${tok[$((i + 1))]:-}; i=$((i + 2)) ;;
-                -o|-e) i=$((i + 2)) ;;
+                -o) out=${tok[$((i + 1))]:-}; i=$((i + 2)) ;;
+                -e) i=$((i + 2)) ;;
                 *) break ;;
             esac
         done
         [ $i -lt ${#tok[@]} ] || continue
+        n=$((n + 1))
+        [ "$n" -ge "${BENCH_INV:-1}" ] || continue
+        BENCH_WORKLOAD=${out%.out}
         BENCH_BIN=${tok[$i]##*/}
         # specinvoke repite al final las redirecciones en sintaxis de shell
         # ("< in > out 2>> err"); ya van en -i/-o/-e y no son argumentos
@@ -116,9 +123,32 @@ bench_def() {
     BENCH_RUNDIR="$base/run/$(_bench_rundir_name)"
     BENCH_CKPT="$(_bench_short "$base")_r_noavx"
     BENCH_NS=$RMC_SPEC_NS
+    # ROI automatico (tools/find_roi.py): ROI_TSV=<dir>/roi.tsv fija el
+    # instante de cada app; el case de abajo (valores a mano) prevalece
+    if [ -n "${ROI_TSV:-}" ] && [ -f "$ROI_TSV" ]; then
+        local roi_ns
+        roi_ns=$(awk -F"\t" -v a="$(_bench_short "$base")" '$1==a {print $2}' "$ROI_TSV")
+        [ -n "$roi_ns" ] && BENCH_NS=$roi_ns
+    fi
     BENCH_STDIN=""
     BENCH_BIN=""; BENCH_ARGS=()
-    _bench_from_speccmds "$SPEC_DIR/$BENCH_RUNDIR/speccmds.cmd" || true
+    # WORKLOADS_TSV (app<TAB>invocacion<TAB>argumentos extra): invocacion de
+    # speccmds.cmd y argumentos que se anaden al final (p. ej. para alargar una
+    # app). BENCH_INV / BENCH_EXTRA en el entorno los sustituyen.
+    local wl_inv="${BENCH_INV:-}" wl_extra="${BENCH_EXTRA:-}" wl
+    if [ -n "${WORKLOADS_TSV:-}" ] && [ -f "$WORKLOADS_TSV" ]; then
+        wl=$(awk -F"\t" -v a="$(_bench_short "$base")" '$1==a {print $2 "\t" $3}' "$WORKLOADS_TSV")
+        if [ -n "$wl" ]; then
+            [ -n "$wl_inv" ] || wl_inv=${wl%%$'\t'*}
+            [ -n "${BENCH_EXTRA+x}" ] || wl_extra=${wl#*$'\t'}
+        fi
+    fi
+    BENCH_INV=${wl_inv:-1} _bench_from_speccmds "$SPEC_DIR/$BENCH_RUNDIR/speccmds.cmd" || true
+    if [ -n "$wl_extra" ]; then
+        local -a _ex; read -r -a _ex <<< "$wl_extra"
+        BENCH_ARGS+=("${_ex[@]}")
+    fi
+    BENCH_INVOCATION=${wl_inv:-1}; BENCH_EXTRA_USED=$wl_extra
 
     # Valores medidos a mano (prevalecen sobre speccmds.cmd)
     case "$base" in
