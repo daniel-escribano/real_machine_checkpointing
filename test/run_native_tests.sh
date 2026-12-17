@@ -31,6 +31,7 @@ CFL="-O2 -mno-avx -mno-avx2"
 gcc $CFL -fPIE -pie -o test_redzone       "$HERE/test_redzone.c"
 gcc $CFL -fPIE -pie -o test_signal_malloc "$HERE/test_signal_malloc.c"
 gcc -O1 -mno-avx -fPIE -pie -o test_vdso  "$HERE/test_vdso.c"
+gcc -O1 -mno-avx -fPIE -pie -o test_insts "$HERE/test_insts.c"
 gcc -O1 -mno-avx -fPIE -pie -rdynamic -o test_pthread_stub "$HERE/test_pthread_stub.c"
 # target_app y test_fd llaman a ckpt_dump() (src/dumper.c + dumper_asm.S enlazados dentro del PIE)
 gcc $CFL -fPIE -pie -fno-stack-protector -fno-builtin -o target_app \
@@ -89,6 +90,23 @@ if gen -t 1000000000 -o pthread.ckpt -- ./test_pthread_stub; then
     [[ "$out" == *"STUB DONE"* ]] && ok "timer without pthread_create" || ko "timer without pthread_create: '$(echo "$out" | tail -1)'"
 else
     ko "timer sin pthread_create: no checkpoint (no se armo el temporizador?)"
+fi
+
+echo "=== trigger after N instructions ==="
+if [ "$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null || echo 9)" -gt 2 ] && [ "$(id -u)" != 0 ]; then
+    echo "  SKIP  perf_event_paranoid > 2"
+else
+    for n in 500000000 3000000000; do
+        if gen -n "$n" -o i.ckpt -- ./test_insts; then
+            c=$(sed -n 's/.*Instructions at dump: \([0-9]*\).*/\1/p' i.ckpt.log)
+            [ -n "$c" ] && [ "$c" -ge "$n" ] && [ "$c" -lt $((n + 1000000)) ] \
+                && ok "dump at $c instructions (requested $n)" || ko "dump at '$c' instructions (requested $n)"
+            out=$(restore loader_pie i.ckpt)
+            [[ "$out" == *"INSTS OK"* ]] && ok "restored after $n instructions" || ko "restore after $n: '$(echo "$out" | tail -1)'"
+        else
+            ko "no checkpoint after $n instructions"
+        fi
+    done
 fi
 
 echo "=== restored program exit code ==="

@@ -21,7 +21,7 @@
 #     y lo renombra al terminar) y se valida con tools/ckpt_inspect.py.
 #
 # Uso:
-#   gen_ckpt.sh -o SALIDA.ckpt [-C DIR] [-t NS | -s SIMBOLO[:N]] [-w]
+#   gen_ckpt.sh -o SALIDA.ckpt [-C DIR] [-t NS | -n INSTR | -s SIMBOLO[:N]] [-w]
 #               [--timeout S] -- comando [args...]
 #
 #   -o SALIDA   checkpoint a generar. Junto a el quedan SALIDA.log (stderr:
@@ -30,8 +30,10 @@
 #   -C DIR      directorio de trabajo del programa (por defecto el actual);
 #               el checkpoint lo guarda y gem5 lo restaura
 #   -t NS       volcado a los NS nanosegundos (CKPT_AFTER_NS)
+#   -n INSTR    volcado tras INSTR instrucciones de usuario del hilo principal
+#               (CKPT_AFTER_INSTS; necesita perf_event_paranoid <= 2)
 #   -s SIM[:N]  volcado en la N-esima llamada a SIM (CKPT_AT_SYMBOL)
-#               Sin -t ni -s: el programa llama a ckpt_dump() o se le envia
+#               Sin -t, -n ni -s: el programa llama a ckpt_dump() o se le envia
 #               SIGUSR1 a mano.
 #   -i FICHERO  entrada estandar del programa (por defecto /dev/null, para
 #               que no dependa de desde donde se lance). Si es un fichero,
@@ -49,13 +51,14 @@ set -uo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
 LOG_COMPONENT=gen
 
-OUT=""; DIR="$PWD"; NS=""; SYM=""; WAIT=0; TIMEOUT=900; STDIN=/dev/null
+OUT=""; DIR="$PWD"; NS=""; INSTS=""; SYM=""; WAIT=0; TIMEOUT=900; STDIN=/dev/null
 while [ $# -gt 0 ]; do
     case "$1" in
         -o) OUT=$2; shift 2 ;;
         -i) STDIN=$2; shift 2 ;;
         -C) DIR=$2; shift 2 ;;
         -t) NS=$2; shift 2 ;;
+        -n) INSTS=$2; shift 2 ;;
         -s) SYM=$2; shift 2 ;;
         -w) WAIT=1; shift ;;
         --timeout) TIMEOUT=$2; shift 2 ;;
@@ -105,6 +108,9 @@ ENVV=(GLIBC_TUNABLES="$RMC_NOAVX_TUNABLES" LD_BIND_NOW=1
 TRIGGER="manual (ckpt_dump / SIGUSR1)"
 if [ -n "$NS" ]; then
     ENVV+=(CKPT_AFTER_NS="$NS"); TRIGGER="after_ns=$NS"
+fi
+if [ -n "$INSTS" ]; then
+    ENVV+=(CKPT_AFTER_INSTS="$INSTS"); TRIGGER="after_insts=$INSTS"
 fi
 if [ -n "$SYM" ]; then
     ENVV+=(CKPT_AT_SYMBOL="${SYM%%:*}")

@@ -22,6 +22,13 @@
  *          LD_PRELOAD=./build/libckpt.so ./your_app
  *      CKPT_AT_SYMBOL_CALL defaults to 1 (first call).
  *
+ *   4. Instruction count (CKPT_AFTER_INSTS user-space instructions retired by
+ *      the main thread since the library is loaded): a perf_event counter that
+ *      sends SIGUSR1 to that thread on overflow. Needs perf_event_paranoid <= 2.
+ *      The count read at the dump is logged (the overflow has some skid).
+ *        CKPT_OUTPUT=dump.ckpt CKPT_AFTER_INSTS=5000000000 \
+ *          LD_PRELOAD=./build/libckpt.so ./your_app
+ *
  * Compilation (handled by Makefile):
  *   gcc -O2 -shared -fPIC -o build/libckpt.so src/libckpt.c \
  *       build/dumper_pic.o build/dumper_asm_pic.o -Isrc -ldl -lpthread
@@ -43,6 +50,9 @@
 #include <stdatomic.h>
 #include <ucontext.h>
 #include <errno.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <linux/perf_event.h>
 #include "checkpoint.h"
 #define CKPT_LOG_COMPONENT "libckpt"   /* prefix of every CKPT_* message */
 #include "dumper.h"
@@ -58,6 +68,8 @@ int ckpt_dump_impl(const char *path, ckpt_regs_t *regs);
 static atomic_int  g_dumped      = 0;   /* 1 once a dump has been taken */
 static const char *g_output_path = NULL;
 static uint64_t    g_after_ns    = 0;   /* 0 = disabled */
+static uint64_t    g_after_insts = 0;   /* 0 = disabled */
+static int         g_insts_fd    = -1;  /* perf counter of CKPT_AFTER_INSTS */
 
 /* --- Symbol-hook state -------------------------------------------- */
 static char    g_sym_name[256]  = {0};  /* CKPT_AT_SYMBOL value       */
@@ -83,6 +95,18 @@ static void page_set_writable(void *addr, int writable)
 static void do_dump_from_ucontext(ucontext_t *uc)
 {
     if (atomic_exchange(&g_dumped, 1) != 0) return; /* already dumped */
+
+    /* Read and close the counter first: its descriptor is not part of the
+     * program and must not be seen by the dumper. */
+    if (g_insts_fd >= 0) {
+        uint64_t count = 0;
+        ioctl(g_insts_fd, PERF_EVENT_IOC_DISABLE, 0);
+        if (read(g_insts_fd, &count, sizeof(count)) == sizeof(count))
+            CKPT_INFO("Instructions at dump: %lu (requested %lu)",
+                      (unsigned long)count, (unsigned long)g_after_insts);
+        close(g_insts_fd);
+        g_insts_fd = -1;
+    }
 
     ckpt_regs_t regs = {0};
 
@@ -456,6 +480,54 @@ static int arm_dump_timer(uint64_t ns, pid_t *tid_out){
     return 0;
 }
 /* ------------------------------------------------------------------ */
+/*  Instruction counter: raise SIGUSR1 after CKPT_AFTER_INSTS          */
+/* ------------------------------------------------------------------ */
+
+/* arm_dump_counter: one-shot overflow of a user-space instruction counter of the
+ *   current thread. Returns 0 if ok; -1 with the cause already logged.
+ */
+static int arm_dump_counter(uint64_t insts)
+{
+    struct perf_event_attr attr = {0};
+    attr.size           = sizeof(attr);
+    attr.type           = PERF_TYPE_HARDWARE;
+    attr.config         = PERF_COUNT_HW_INSTRUCTIONS;
+    attr.sample_period  = insts;
+    attr.disabled       = 1;
+    attr.pinned         = 1;
+    attr.exclude_kernel = 1;
+    attr.exclude_hv     = 1;
+    attr.wakeup_events  = 1;
+
+    int fd = (int)syscall(SYS_perf_event_open, &attr, 0, -1, -1, PERF_FLAG_FD_CLOEXEC);
+    if (fd < 0) {
+        CKPT_ERROR("perf_event_open: errno=%d (%s); is perf_event_paranoid <= 2?",
+                   errno, strerror(errno));
+        return -1;
+    }
+    /* Out of the low range, so the program gets the same descriptor numbers */
+    int high = fcntl(fd, F_DUPFD_CLOEXEC, 900);
+    if (high >= 0) { close(fd); fd = high; }
+
+    struct f_owner_ex owner = { .type = F_OWNER_TID, .pid = gettid() };
+    if (fcntl(fd, F_SETOWN_EX, &owner) != 0 ||
+        fcntl(fd, F_SETSIG, SIGUSR1) != 0 ||
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_ASYNC) != 0) {
+        CKPT_ERROR("fcntl on the perf counter: errno=%d (%s)", errno, strerror(errno));
+        close(fd);
+        return -1;
+    }
+    g_insts_fd = fd;
+    if (ioctl(fd, PERF_EVENT_IOC_RESET, 0) != 0 || ioctl(fd, PERF_EVENT_IOC_REFRESH, 1) != 0) {
+        CKPT_ERROR("ioctl on the perf counter: errno=%d (%s)", errno, strerror(errno));
+        g_insts_fd = -1;
+        close(fd);
+        return -1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /*  Constructor: runs when the .so is loaded by the dynamic linker     */
 /* ------------------------------------------------------------------ */
 __attribute__((constructor))
@@ -478,6 +550,8 @@ static void libckpt_init(void)
     const char *after_str = getenv("CKPT_AFTER_NS");
     if (after_str) g_after_ns = (uint64_t)strtoull(after_str, NULL, 10);
 
+    const char *insts_str = getenv("CKPT_AFTER_INSTS");
+    if (insts_str) g_after_insts = (uint64_t)strtoull(insts_str, NULL, 10);
 
     const char *sym_str = getenv("CKPT_AT_SYMBOL");
     if (sym_str) {
@@ -515,5 +589,15 @@ static void libckpt_init(void)
         }
         CKPT_INFO("Timer armed (%lu ns, tid %d).",
                  (unsigned long)g_after_ns, (int)tid);
+    }
+
+    /* Last, so that the constructor itself is not counted */
+    if (g_after_insts > 0) {
+        CKPT_INFO("Counter armed (%lu instructions).", (unsigned long)g_after_insts);
+        if (arm_dump_counter(g_after_insts) != 0) {
+            CKPT_FATAL("CKPT_AFTER_INSTS=%lu requested but the counter could not be armed, exiting",
+                       (unsigned long)g_after_insts);
+            _exit(1);
+        }
     }
 }
