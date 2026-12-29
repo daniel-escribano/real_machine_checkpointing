@@ -55,7 +55,7 @@ $(BUILD_DIR)/dumper_asm_pic.o: src/dumper_asm.S | $(BUILD_DIR)
 
 $(BUILD_DIR)/libckpt.so: src/libckpt.c $(BUILD_DIR)/dumper_pic.o $(BUILD_DIR)/dumper_asm_pic.o src/checkpoint.h | $(BUILD_DIR)
 	$(CC) $(PIC_CFLAGS) -shared -o $@ src/libckpt.c \
-		$(BUILD_DIR)/dumper_pic.o $(BUILD_DIR)/dumper_asm_pic.o -ldl -lpthread
+		$(BUILD_DIR)/dumper_pic.o $(BUILD_DIR)/dumper_asm_pic.o -Wl,--as-needed -ldl -lpthread -lrt
 	@echo "Built libckpt.so at $@"
 
 # --- Custom Loader --------------------------------------------------------
