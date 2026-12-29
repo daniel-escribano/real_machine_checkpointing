@@ -278,15 +278,15 @@ static void sigtrap_handler(int sig, siginfo_t *info, void *ctx)
 /*  Single-step SIGTRAP re-arm handler                                  */
 /*  After TF fires we reinstall INT3 and clear TF.                      */
 /* ------------------------------------------------------------------ */
-static __thread int g_rearm_pending __attribute__((tls_model("initial-exec"))) = 0;
 
 static void sigtrap_rearm_or_hook(int sig, siginfo_t *info, void *ctx)
 {
     ucontext_t *uc = (ucontext_t *)ctx;
     int local_errno = errno;
-    if (g_rearm_pending) {
-        /* We're here because of TF single-step -- reinstall INT3 */
-        g_rearm_pending = 0;
+    if (info->si_code == TRAP_TRACE) {
+        /* We're here because of TF single-step -- reinstall INT3. Told by
+         * si_code and not by a __thread flag: a TLS variable in this library
+         * would shift the TLS of libc in every checkpoint. */
         uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)(1 << 8); /* clear TF */
 
         if (atomic_load(&g_sym_call_count) < g_sym_target_call) set_code_byte(0xCC);
@@ -297,9 +297,6 @@ static void sigtrap_rearm_or_hook(int sig, siginfo_t *info, void *ctx)
     /* Normal breakpoint hit */
     sigtrap_handler(sig, info, ctx);
     errno = local_errno;
-    /* If TF was set by sigtrap_handler (not-yet-target call), mark rearm */
-    if (uc->uc_mcontext.gregs[REG_EFL] & (1 << 8))
-        g_rearm_pending = 1;
 }
 
 /* ------------------------------------------------------------------ */

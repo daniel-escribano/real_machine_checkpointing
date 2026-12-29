@@ -56,12 +56,17 @@ restore() {    # restore <loader> <ckpt> [args]: program stdout
 }
 
 # ms that a program takes on this machine: the dump must fall before it ends
-duration() { local t0; t0=$(date +%s%N); "$@" > /dev/null; echo $(( ($(date +%s%N) - t0) / 1000000 )); }
+# (minimum of 3: with the machine busy one alone may be too long)
+duration() {
+    local i t0
+    for i in 1 2 3; do t0=$(date +%s%N); "$@" > /dev/null; echo $(( ($(date +%s%N) - t0) / 1000000 )); done | sort -n | head -1
+}
 
 echo "=== size of libckpt.so in memory ==="
 # It is the first library mapped: one page more or less moves all the others,
 # so the new checkpoints would not match the SPEC ones already generated.
 libckpt_size=$(readelf -lW "$REPO/build/libckpt.so" | awk '$1 == "LOAD" {print $3, $6}' | tail -1 | { read -r v m; echo $(( (v + m + 4095) / 4096 )); })
+readelf -lW "$REPO/build/libckpt.so" | grep -q ' TLS ' && ko "libckpt.so has TLS variables (they shift those of libc)" || ok "libckpt.so has no TLS"
 [ "$libckpt_size" = 182 ] && ok "libckpt.so takes 182 pages" || ko "libckpt.so takes $libckpt_size pages, not 182 (adjust MAPS_BUF_SZ)"
 
 echo "=== target_app (PIE, ckpt_dump) ==="
@@ -78,7 +83,7 @@ echo "=== test_fd ==="
 echo "=== red zone ($N runs) ==="
 dur=$(duration ./test_redzone)
 for i in $(seq 1 "$N"); do
-    gen -t $(( dur * 1000 * (200 + 550 * i / N) )) -o rz.ckpt -- ./test_redzone || { ko "redzone run $i: no checkpoint"; continue; }
+    gen -t $(( dur * 1000 * (100 + 350 * i / N) )) -o rz.ckpt -- ./test_redzone || { ko "redzone run $i: no checkpoint"; continue; }
     out=$(restore loader_pie rz.ckpt)
     if [[ "$out" == *"REDZONE OK"* && "$out" != *CORRUPT* ]]; then ok "redzone run $i"
     else ko "redzone run $i: '$(echo "$out" | tail -1)'"; fi
@@ -88,7 +93,7 @@ echo "=== signal inside malloc ($N runs) ==="
 dur=$(duration ./test_signal_malloc)
 for i in $(seq 1 "$N"); do
     # gen_ckpt fails (timeout) if the dump deadlocks inside malloc
-    gen --timeout 20 -t $(( (RANDOM % (dur * 6 / 10) + dur / 10) * 1000000 )) -o m.ckpt -- ./test_signal_malloc \
+    gen --timeout 20 -t $(( (RANDOM % (dur * 35 / 100) + dur / 10) * 1000000 )) -o m.ckpt -- ./test_signal_malloc \
         || { ko "malloc run $i: no checkpoint (deadlock?)"; continue; }
     out=$(restore loader_pie m.ckpt)
     [[ "$out" == *"MALLOC OK"* ]] && ok "malloc run $i" || ko "malloc run $i: '$(echo "$out" | tail -1)'"
@@ -96,21 +101,22 @@ done
 
 echo "=== several threads ($N runs of each) ==="
 export OMP_NUM_THREADS=4
-threads_run() {    # threads_run <name> <max ms> <threads (regex)> <expected text> <command...>
-    local name=$1 max=$2 nthr=$3 want=$4 i ms out; shift 4
+threads_run() {    # threads_run <name> <threads (regex)> <expected text> <command...>
+    local name=$1 nthr=$2 want=$3 i ms out dur; shift 3
+    dur=$(duration "$@")
     for i in $(seq 1 "$N"); do
-        ms=$(( RANDOM % max + 20 ))
+        ms=$(( RANDOM % (dur * 35 / 100) + dur / 10 ))
         gen --timeout 20 -t ${ms}000000 -o th.ckpt -- "$@" || { ko "$name run $i ($ms ms): no checkpoint"; continue; }
         grep -q "^--- HILOS ($nthr) ---" th.ckpt.inspect || { ko "$name run $i ($ms ms): not $nthr threads"; continue; }
         out=$(restore loader_pie th.ckpt)
         [[ "$out" == *"$want"* ]] && ok "$name run $i ($ms ms)" || ko "$name run $i ($ms ms): '$(echo "$out" | tail -1)'"
     done
 }
-threads_run sync 900 4 "FIN fallos=0" ./test_threads sync 4 1000000
+threads_run sync 4 "FIN fallos=0" ./test_threads sync 4 1000000
 # join creates and joins its threads in rounds: between two there are fewer
-threads_run join 60 "[234]" "FIN fallos=0" ./test_threads join 4 100000000
-threads_run mp   250 4 "FIN fallos=0" ./test_threads mp 4 20000000
-threads_run omp  150 4 "$(./test_omp 400)" ./test_omp 400
+threads_run join "[234]" "FIN fallos=0" ./test_threads join 4 100000000
+threads_run mp   4 "FIN fallos=0" ./test_threads mp 4 20000000
+threads_run omp  4 "$(./test_omp 400)" ./test_omp 400
 
 echo "=== dump at an address (no perf), hooked instruction emulated ==="
 offset() { nm "$1" | awk -v s="$2" '$3 == s {sub(/^0+/, "", $1); print "0x" $1}'; }
