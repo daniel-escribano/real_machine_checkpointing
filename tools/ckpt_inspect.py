@@ -7,6 +7,8 @@ ROIRIP_OFF, STACKVA_OFF   = 4416, 4424
 BRK_OFF                   = 4432
 REGION_SZ, FD_SZ          = 104, 272
 CKPT_MAGIC, CKPT_VERSION  = 0x474D35434B505400, 2
+CKPT_VERSION_MT           = 3        # con bloque de hilos
+THREADS_OFF, THREAD_SZ    = 4440, 4416
 CKPT_FLAG_HEAP            = 0x04
 CKPT_FD_CWD               = -100
 
@@ -24,8 +26,8 @@ def main(path, extra_addr=None):
     print(f"magic=0x{magic:x} ver={ver} num_regions={nreg} num_fds={nfds}")
     if magic != CKPT_MAGIC:
         print("  !! magic incorrecto: no es un checkpoint RMC")
-    if ver != CKPT_VERSION:
-        print(f"  !! version {ver} != {CKPT_VERSION}: el loader actual lo rechazara, regeneralo")
+    if ver not in (CKPT_VERSION, CKPT_VERSION_MT):
+        print(f"  !! version {ver} no es {CKPT_VERSION} ni {CKPT_VERSION_MT}: el loader actual lo rechazara, regeneralo")
     print(f"roi_entry_rip=0x{roi_rip:x}  stack_va=0x{stack_va:x}  "
           f"brk={f'0x{brk:x}' if brk else 'no guardado (final del [heap])'}")
 
@@ -68,6 +70,23 @@ def main(path, extra_addr=None):
     for s, e, p, fl, fo, ds, nm in regions:
         pr = ("r" if p & 1 else "-") + ("w" if p & 2 else "-") + ("x" if p & 4 else "-")
         print(f"0x{s:012x} 0x{e:012x} {e-s:10d} {pr:>5} 0x{fl:03x} {fo:12d} {ds:10d}  {nm}")
+
+    if ver == CKPT_VERSION_MT:
+        nthr, main_tid, thr_off, main_clear = struct.unpack_from("<IiQQ", hdr, THREADS_OFF)
+        print(f"\n--- HILOS ({nthr + 1}) ---")
+        print(f"  principal tid={main_tid} rip=0x{roi_rip:x} rsp=0x{stack_va:x} clear_tid=0x{main_clear:x}")
+        if nthr == 0 or thr_off + nthr * THREAD_SZ > fsize:
+            print("  !! bloque de hilos vacio o fuera del fichero")
+            nthr = 0
+        for i in range(nthr):
+            f.seek(thr_off + i * THREAD_SZ)
+            b = f.read(THREAD_SZ)
+            tid, clear = struct.unpack_from("<i4xQ", b, 0)
+            v = dict(zip(RNAMES, struct.unpack_from("<26Q", b, 64)))
+            print(f"  tid={tid} rip=0x{v['rip']:x} rsp=0x{v['rsp']:x} rax=0x{v['rax']:x} fs_base=0x{v['fs_base']:x} clear_tid=0x{clear:x}")
+            for r in ("rip", "rsp", "fs_base"):
+                if not any(s <= v[r] < e and ds for s, e, _, _, _, ds, _ in regions):
+                    print(f"  !! {r} del hilo {tid} no cae en ninguna region volcada")
 
     print("\n--- FDs ---")
     for fd, fl, off, p in fds:

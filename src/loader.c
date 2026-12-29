@@ -42,7 +42,7 @@
  *       the final trampoline, and the scratch stack
  *    5. switch_stack_and_restore(ctx, scratch_stack_top)
  *       v (now on scratch stack)
- *    6. restore_and_jump(ctx):
+ *    6. restore_and_jump(ctx) (also creates the other threads, if any):
  *         - grow the program break up to the target heap end when the
  *           heap lies above the loader's break (see "Program break")
  *         - munmap + mmap(MAP_FIXED) + memcpy + mprotect for each region
@@ -81,6 +81,7 @@
 #include <sys/prctl.h>
 #include <sys/auxv.h>
 #include <signal.h>
+#include <sched.h>
 
 #include "checkpoint.h"
 
@@ -182,6 +183,8 @@ __asm__ (
     "    syscall\n"
     "    movq  %r12, %rax\n"
     "1:\n"
+    /* The address space is final: let the other threads go */
+    "    movl  $1, rmc_tramp_go(%rip)\n"
     /* b) RFLAGS via the scratch stack, then GPRs, then %rsp, then jump.
      *    mov does not modify flags, so RFLAGS survives until the jmp. */
     "    pushq 0x88(%rax)\n"
@@ -208,7 +211,57 @@ __asm__ (
     "rmc_tramp_rip: .quad 0\n"
     "rmc_tramp_ckpt: .quad 0\n"
     "rmc_tramp_ckpt_len: .quad 0\n"
+    "rmc_tramp_go: .quad 0\n"
     "rmc_tramp_end:\n"
+);
+
+/* ------------------------------------------------------------------ */
+/*  The other threads (version 3 checkpoints)                            */
+/*                                                                       */
+/*  Each one owns THREAD_AREA bytes after the scratch page: its          */
+/*  registers, a copy of this stub (its rip slot must be its own) and a  */
+/*  small stack. On entry %rax = &ckpt_regs_t. It waits for the main     */
+/*  thread to finish with the address space and loads its registers.     */
+/* ------------------------------------------------------------------ */
+extern const char rmc_tramp_go[];
+extern const char rmc_thr_start[], rmc_thr_end[], rmc_thr_rip[], rmc_thr_go[];
+
+__asm__ (
+    "    .text\n"
+    "    .balign 16\n"
+    "    .globl rmc_thr_start, rmc_thr_end, rmc_thr_rip, rmc_thr_go\n"
+    "    .globl rmc_tramp_go\n"
+    "rmc_thr_start:\n"
+    "    movq  rmc_thr_go(%rip), %rcx\n"
+    "1:  movl  (%rcx), %edx\n"
+    "    testl %edx, %edx\n"
+    "    jnz   2f\n"
+    "    pause\n"
+    "    jmp   1b\n"
+    "2:  fxrstor 0x100(%rax)\n"
+    "    pushq 0x88(%rax)\n"
+    "    popfq\n"
+    "    movq  0x38(%rax), %rsp\n"
+    "    movq  0x78(%rax), %r15\n"
+    "    movq  0x70(%rax), %r14\n"
+    "    movq  0x68(%rax), %r13\n"
+    "    movq  0x60(%rax), %r12\n"
+    "    movq  0x58(%rax), %r11\n"
+    "    movq  0x50(%rax), %r10\n"
+    "    movq  0x48(%rax), %r9\n"
+    "    movq  0x40(%rax), %r8\n"
+    "    movq  0x30(%rax), %rbp\n"
+    "    movq  0x28(%rax), %rdi\n"
+    "    movq  0x20(%rax), %rsi\n"
+    "    movq  0x18(%rax), %rdx\n"
+    "    movq  0x10(%rax), %rcx\n"
+    "    movq  0x08(%rax), %rbx\n"
+    "    movq  0x00(%rax), %rax\n"
+    "    jmp   *rmc_thr_rip(%rip)\n"
+    "    .balign 8\n"
+    "rmc_thr_rip: .quad 0\n"
+    "rmc_thr_go:  .quad 0\n"
+    "rmc_thr_end:\n"
 );
 
 /* ------------------------------------------------------------------ */
@@ -226,6 +279,9 @@ __asm__ (
 #define SCRATCH_SZ     (131072)                  /* 128 KB, plenty   */
 #define SCRATCH_TRAMP_OFF (0x2000)
 #define SCRATCH_STACK_OFF (SCRATCH_SZ)           /* top of scratch   */
+#define THREAD_AREA    (8192)                    /* one per extra thread, after SCRATCH_SZ */
+#define THREAD_CODE_OFF (sizeof(ckpt_regs_t))
+#define MAX_CKPT_THREADS 4096
 
 /* Parameters for the restore stage, stored in the scratch page */
 typedef struct {
@@ -237,6 +293,9 @@ typedef struct {
     uint64_t       brk_grow;      /* brk() up to here before restoring  */
     uint64_t       heap_start;    /* target [heap], for the prctl fallback */
     uint64_t       heap_end;
+    const ckpt_thread_t *threads; /* the other threads (inside ckpt_data) */
+    uint32_t       num_threads;
+    uint64_t       main_clear_tid;
     ckpt_regs_t    regs;
 } restore_ctx_t;
 
@@ -336,6 +395,47 @@ static void patch_vdso(uint8_t *base, size_t size)
 /*  This function NEVER uses the loader's original stack.               */
 /*  It runs entirely on the scratch stack (switched in stage-switch).   */
 /* ------------------------------------------------------------------ */
+/* Create the other threads. They share everything with this one, as pthreads
+ * do, and wait in rmc_thr_start until the trampoline sets rmc_tramp_go. The
+ * kernel gives them new tids; the restored libc keeps the ones it has in
+ * memory (lock owners, pthread_join), which stay consistent among themselves. */
+static void start_threads(restore_ctx_t *ctx)
+{
+    for (uint32_t i = 0; i < ctx->num_threads; i++) {
+        const ckpt_thread_t *t = &ctx->threads[i];
+        char *area = (char *)SCRATCH_VA + SCRATCH_SZ + (size_t)i * THREAD_AREA;
+        char *code = area + THREAD_CODE_OFF;
+        uint64_t *top = (uint64_t *)(area + THREAD_AREA);
+        uint64_t v;
+        memcpy(area, &t->regs, sizeof(ckpt_regs_t));
+        memcpy(code, rmc_thr_start, (size_t)(rmc_thr_end - rmc_thr_start));
+        v = t->regs.rip;
+        memcpy(code + (rmc_thr_rip - rmc_thr_start), &v, 8);
+        v = (uint64_t)(uintptr_t)(ctx->tramp + (rmc_tramp_go - rmc_tramp_start));
+        memcpy(code + (rmc_thr_go - rmc_thr_start), &v, 8);
+        top[-2] = (uint64_t)(uintptr_t)area;     /* popped into %rax */
+        top[-1] = (uint64_t)(uintptr_t)code;     /* return address */
+
+        unsigned long flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+                              CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS |
+                              (t->clear_tid ? CLONE_CHILD_CLEARTID : 0);
+        register uint64_t ctid __asm__("r10") = t->clear_tid;
+        register uint64_t tls  __asm__("r8")  = t->regs.fs_base;
+        long ret;
+        __asm__ volatile(
+            "syscall\n\t"
+            "testq %%rax, %%rax\n\t"
+            "jnz 1f\n\t"
+            "popq %%rax\n\t"
+            "ret\n"
+            "1:\n\t"
+            : "=a"(ret)
+            : "a"((long)SYS_clone), "D"(flags), "S"(&top[-2]), "d"(0L), "r"(ctid), "r"(tls)
+            : "rcx", "r11", "memory");
+        if (ret < 0) DIE("clone failed, cannot recreate a thread");
+    }
+}
+
 __attribute__((noinline, noreturn, used))
 static void restore_and_jump(restore_ctx_t *ctx)
 {
@@ -359,7 +459,15 @@ static void restore_and_jump(restore_ctx_t *ctx)
             continue;
         }
 
-        if (d->flags & CKPT_FLAG_SKIP) continue;
+        /* Unreadable region (guard page, address space that malloc reserves
+         * for the arena of a thread and later opens with mprotect) */
+        if (d->flags & CKPT_FLAG_SKIP) {
+            if (mmap((void *)(uintptr_t)d->start, sz, PROT_NONE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE,
+                     -1, 0) == MAP_FAILED)
+                DIE("cannot reserve an unreadable region");
+            continue;
+        }
         int prot = 0;
         if (d->prot & CKPT_PROT_R) prot |= PROT_READ;
         if (d->prot & CKPT_PROT_W) prot |= PROT_WRITE;
@@ -406,9 +514,11 @@ static void restore_and_jump(restore_ctx_t *ctx)
     /* The loader's glibc startup did set_tid_address(&its TCB->tid). That
      * TCB lives in the loader's own break, which the trampoline may unmap
      * (fix_brk) or the restored regions may cover. At exit the kernel would
-     * write 0 there and futex-wake it. The target is single-threaded after
-     * restore and nobody waits on that futex: clear it. */
-    syscall(SYS_set_tid_address, NULL);
+     * write 0 there and futex-wake it. Put the target's one (NULL in a
+     * one-thread checkpoint: nobody waits on that futex). */
+    syscall(SYS_set_tid_address, ctx->main_clear_tid);
+
+    start_threads(ctx);
 
     log_str("[loader] Setting FS base and jumping to ROI\n");
     if (ctx->fs_base) {
@@ -460,7 +570,7 @@ static void switch_stack_and_restore(restore_ctx_t *ctx, void *scratch_top)
 /* ------------------------------------------------------------------ */
 static int restored(const ckpt_region_t *d)
 {
-    return !(d->flags & CKPT_FLAG_SKIP) && !strstr(d->name, "[vsyscall]");
+    return !strstr(d->name, "[vsyscall]");
 }
 
 /* Index of the first restored region intersecting [lo, hi), or -1 */
@@ -673,7 +783,11 @@ int main(int argc, char *argv[])
     ckpt_header_t hdr;
     if (read_exact(fd, &hdr, sizeof(hdr)) != sizeof(hdr)) DIE("Header read");
     if (hdr.magic != CKPT_MAGIC)     DIE("Bad magic");
-    if (hdr.version != CKPT_VERSION) DIE("Version mismatch (regenerate the checkpoint)");
+    if (hdr.version != CKPT_VERSION && hdr.version != CKPT_VERSION_MT)
+        DIE("Version mismatch (regenerate the checkpoint)");
+    uint32_t num_threads = hdr.version == CKPT_VERSION_MT ? hdr.num_threads : 0;
+    if (num_threads > MAX_CKPT_THREADS) DIE("Corrupt checkpoint (number of threads)");
+    size_t scratch_sz = SCRATCH_SZ + (size_t)num_threads * THREAD_AREA;
 
     log_str("[loader] ROI RIP=");
     log_hex64(hdr.roi_entry_rip);
@@ -686,6 +800,9 @@ int main(int argc, char *argv[])
     uint64_t file_size = (uint64_t)st.st_size;
     uint64_t data_off = CKPT_DATA_OFFSET((uint64_t)hdr.num_regions, (uint64_t)hdr.num_fds);
     if (data_off > file_size) DIE("Truncated checkpoint (descriptors)");
+    if (num_threads && (hdr.threads_offset < data_off || hdr.threads_offset > file_size ||
+                        (uint64_t)num_threads * sizeof(ckpt_thread_t) > file_size - hdr.threads_offset))
+        DIE("Corrupt or truncated checkpoint (threads)");
 
     /* ---- 1b. Region descriptors (temporary copy to plan the layout) ---- */
     size_t desc_sz = hdr.num_regions * sizeof(ckpt_region_t);
@@ -748,7 +865,7 @@ int main(int argc, char *argv[])
     loader_overlap(descs, hdr.num_regions,
                    (uint64_t)(uintptr_t)sbrk(0) + 0x100000 /* + malloc slack */);
     if ((o = find_overlap(descs, hdr.num_regions, (uint64_t)(uintptr_t)SCRATCH_VA,
-                          (uint64_t)(uintptr_t)SCRATCH_VA + SCRATCH_SZ)) >= 0)
+                          (uint64_t)(uintptr_t)SCRATCH_VA + scratch_sz)) >= 0)
         die_overlap(&descs[o], "the loader scratch page");
     if ((o = find_overlap(descs, hdr.num_regions, (uint64_t)(uintptr_t)ckpt_data,
                           (uint64_t)(uintptr_t)ckpt_data + map_len)) >= 0)
@@ -808,7 +925,7 @@ int main(int argc, char *argv[])
     restore_fds(fds, hdr.num_fds, remaps, nremaps);
 
     /* ---- 4. Allocate scratch page ---- */
-    void *scratch = mmap(SCRATCH_VA, SCRATCH_SZ,
+    void *scratch = mmap(SCRATCH_VA, scratch_sz,
                          PROT_READ | PROT_WRITE | PROT_EXEC,
                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
                          -1, 0);
@@ -823,6 +940,9 @@ int main(int argc, char *argv[])
     ctx->descs       = descs;
     ctx->fs_base     = hdr.regs.fs_base;
     ctx->regs        = hdr.regs;
+    ctx->threads     = (const ckpt_thread_t *)((char *)ckpt_data + hdr.threads_offset);
+    ctx->num_threads = num_threads;
+    ctx->main_clear_tid = num_threads ? hdr.main_clear_tid : 0;
     ctx->brk_grow    = brk_grow;
     ctx->heap_start  = heap_start;
     ctx->heap_end    = heap_end;

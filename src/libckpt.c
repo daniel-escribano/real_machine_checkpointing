@@ -108,44 +108,8 @@ static void do_dump_from_ucontext(ucontext_t *uc)
         g_insts_fd = -1;
     }
 
-    ckpt_regs_t regs = {0};
-
-#ifdef __x86_64__
-    regs.rax    = (uint64_t)uc->uc_mcontext.gregs[REG_RAX];
-    regs.rbx    = (uint64_t)uc->uc_mcontext.gregs[REG_RBX];
-    regs.rcx    = (uint64_t)uc->uc_mcontext.gregs[REG_RCX];
-    regs.rdx    = (uint64_t)uc->uc_mcontext.gregs[REG_RDX];
-    regs.rsi    = (uint64_t)uc->uc_mcontext.gregs[REG_RSI];
-    regs.rdi    = (uint64_t)uc->uc_mcontext.gregs[REG_RDI];
-    regs.rbp    = (uint64_t)uc->uc_mcontext.gregs[REG_RBP];
-    regs.rsp    = (uint64_t)uc->uc_mcontext.gregs[REG_RSP];
-    regs.r8     = (uint64_t)uc->uc_mcontext.gregs[REG_R8];
-    regs.r9     = (uint64_t)uc->uc_mcontext.gregs[REG_R9];
-    regs.r10    = (uint64_t)uc->uc_mcontext.gregs[REG_R10];
-    regs.r11    = (uint64_t)uc->uc_mcontext.gregs[REG_R11];
-    regs.r12    = (uint64_t)uc->uc_mcontext.gregs[REG_R12];
-    regs.r13    = (uint64_t)uc->uc_mcontext.gregs[REG_R13];
-    regs.r14    = (uint64_t)uc->uc_mcontext.gregs[REG_R14];
-    regs.r15    = (uint64_t)uc->uc_mcontext.gregs[REG_R15];
-    regs.rip    = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
-    regs.rflags = (uint64_t)uc->uc_mcontext.gregs[REG_EFL];
-    regs.cs     = (uint64_t) uc->uc_mcontext.gregs[REG_CSGSFS]        & 0xFFFF;
-    regs.gs     = (uint64_t)(uc->uc_mcontext.gregs[REG_CSGSFS] >> 16) & 0xFFFF;
-    regs.fs     = (uint64_t)(uc->uc_mcontext.gregs[REG_CSGSFS] >> 32) & 0xFFFF;
-
-    syscall(158 /*arch_prctl*/, 0x1003 /*ARCH_GET_FS*/, &regs.fs_base);
-    syscall(158 /*arch_prctl*/, 0x1004 /*ARCH_GET_GS*/, &regs.gs_base);
-
-    if (uc->uc_mcontext.fpregs) {
-        /* Assuming standard Linux xsave layout or at least fxsave (512 bytes) */
-        regs.fpregs_size = sizeof(struct _libc_fpstate);
-        memcpy(regs.fpregs, uc->uc_mcontext.fpregs, regs.fpregs_size);
-    } else {
-        regs.fpregs_size = 0;
-    }
-#else
-#  error "libckpt only supports x86-64"
-#endif
+    ckpt_regs_t regs;
+    ckpt_regs_from_ucontext(&regs, uc);
 
     /* We are inside a signal handler: only async-signal-safe logging */
     CKPT_INFO("Dumping checkpoint to: %s", g_output_path);
@@ -426,7 +390,7 @@ static void install_symbol_hook(void)
     struct sigaction sa = {0};
     sa.sa_flags     = SA_SIGINFO | SA_RESTART;
     sa.sa_sigaction = sigtrap_rearm_or_hook;
-    sigemptyset(&sa.sa_mask);
+    sigfillset(&sa.sa_mask);     /* another dump must not stop a thread inside the handler */
     sigaction(SIGTRAP, &sa, NULL);
 
     /* Write INT3 */
@@ -565,7 +529,7 @@ static void libckpt_init(void)
     struct sigaction sa = {0};
     sa.sa_flags     = SA_SIGINFO | SA_RESTART;
     sa.sa_sigaction = sigusr1_handler;
-    sigemptyset(&sa.sa_mask);
+    sigfillset(&sa.sa_mask);     /* another dump must not stop a thread inside the handler */
     sigaction(SIGUSR1, &sa, NULL);
 
     CKPT_INFO("Initialized. Output=%s  AfterNs=%lu  Symbol=%s(call#%d)",
