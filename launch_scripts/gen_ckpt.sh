@@ -21,7 +21,7 @@
 #     y lo renombra al terminar) y se valida con tools/ckpt_inspect.py.
 #
 # Uso:
-#   gen_ckpt.sh -o SALIDA.ckpt [-C DIR] [-t NS | -n INSTR | -s SIMBOLO[:N]] [-w]
+#   gen_ckpt.sh -o SALIDA.ckpt [-C DIR] [-t NS | -n INSTR | -s SIMBOLO[:N] | -a [OBJ]+0xDESPL:N] [-w]
 #               [--timeout S] -- comando [args...]
 #
 #   -o SALIDA   checkpoint a generar. Junto a el quedan SALIDA.log (stderr:
@@ -31,9 +31,13 @@
 #               el checkpoint lo guarda y gem5 lo restaura
 #   -t NS       volcado a los NS nanosegundos (CKPT_AFTER_NS)
 #   -n INSTR    volcado tras INSTR instrucciones de usuario del hilo principal
-#               (CKPT_AFTER_INSTS; necesita perf_event_paranoid <= 2)
+#               (CKPT_AFTER_INSTS; necesita perf_event_paranoid <= 2). Sin perf: -a
 #   -s SIM[:N]  volcado en la N-esima llamada a SIM (CKPT_AT_SYMBOL)
-#               Sin -t, -n ni -s: el programa llama a ckpt_dump() o se le envia
+#   -a [OBJ]+0xDESPL:N  volcado justo antes de que la instruccion DESPL del objeto
+#               (vacio = el ejecutable) se ejecute por N-esima vez, sumando
+#               todos los hilos (CKPT_AT_ADDR). No necesita perf ni sudo;
+#               tools/insts2addr da el par para un numero de instrucciones
+#               Sin -t, -n, -s ni -a: el programa llama a ckpt_dump() o se le envia
 #               SIGUSR1 a mano.
 #   -i FICHERO  entrada estandar del programa (por defecto /dev/null, para
 #               que no dependa de desde donde se lance). Si es un fichero,
@@ -51,7 +55,7 @@ set -uo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
 LOG_COMPONENT=gen
 
-OUT=""; DIR="$PWD"; NS=""; INSTS=""; SYM=""; WAIT=0; TIMEOUT=900; STDIN=/dev/null
+OUT=""; DIR="$PWD"; NS=""; INSTS=""; SYM=""; ADDR=""; WAIT=0; TIMEOUT=900; STDIN=/dev/null
 while [ $# -gt 0 ]; do
     case "$1" in
         -o) OUT=$2; shift 2 ;;
@@ -60,6 +64,7 @@ while [ $# -gt 0 ]; do
         -t) NS=$2; shift 2 ;;
         -n) INSTS=$2; shift 2 ;;
         -s) SYM=$2; shift 2 ;;
+        -a) ADDR=$2; shift 2 ;;
         -w) WAIT=1; shift ;;
         --timeout) TIMEOUT=$2; shift 2 ;;
         --) shift; break ;;
@@ -111,11 +116,19 @@ if [ -n "$NS" ]; then
 fi
 if [ -n "$INSTS" ]; then
     ENVV+=(CKPT_AFTER_INSTS="$INSTS"); TRIGGER="after_insts=$INSTS"
+    # CPU hibrida de Intel: el evento generico solo cuenta en los nucleos P
+    if [ -r /sys/devices/cpu_core/cpus ] && [ -d /sys/devices/cpu_atom ]; then
+        NORAND="taskset -c $(cat /sys/devices/cpu_core/cpus) $NORAND"
+        log_info "hybrid CPU: running on the P cores ($(cat /sys/devices/cpu_core/cpus)), the only ones that count"
+    fi
 fi
 if [ -n "$SYM" ]; then
     ENVV+=(CKPT_AT_SYMBOL="${SYM%%:*}")
     [[ "$SYM" == *:* ]] && ENVV+=(CKPT_AT_SYMBOL_CALL="${SYM##*:}")
     TRIGGER="symbol=$SYM"
+fi
+if [ -n "$ADDR" ]; then
+    ENVV+=(CKPT_AT_ADDR="$ADDR"); TRIGGER="at_addr=$ADDR"
 fi
 
 rm -f "$OUT" "$OUT.tmp" "$OUT.log" "$OUT.stdout" "$OUT.inspect" "$OUT.meta"

@@ -13,6 +13,10 @@
 #   redzone     loader must not write below the restored %rsp (red zone)
 #   malloc      dump from a signal that lands inside malloc (no deadlock),
 #               and restored malloc keeps working (program break moved)
+#   threads     programs with several threads (pthreads, OpenMP) dumped at random
+#               points: all the threads are captured and recreated
+#   at_addr     CKPT_AT_ADDR: exact count and emulation of the hooked instruction
+#   insts2addr  trigger after N instructions without perf (needs DYNAMORIO_HOME)
 #   vdso        clock_gettime/gettimeofday keep working after restore
 #
 # What these CANNOT check (gem5-only behaviour) is covered by
@@ -32,6 +36,10 @@ gcc $CFL -fPIE -pie -o test_redzone       "$HERE/test_redzone.c"
 gcc $CFL -fPIE -pie -o test_signal_malloc "$HERE/test_signal_malloc.c"
 gcc -O1 -mno-avx -fPIE -pie -o test_vdso  "$HERE/test_vdso.c"
 gcc -O1 -mno-avx -fPIE -pie -o test_insts "$HERE/test_insts.c"
+gcc $CFL -fPIE -pie -pthread -o test_threads   "$HERE/test_threads.c"
+gcc $CFL -fPIE -pie -fopenmp -o test_omp       "$HERE/test_omp.c"
+gcc -O1 -mno-avx -fPIE -pie -pthread -o test_emul "$HERE/test_emul.c"
+gcc -O1 -mno-avx -fPIE -pie -o test_count      "$HERE/test_count.c"
 gcc -O1 -mno-avx -fPIE -pie -rdynamic -o test_pthread_stub "$HERE/test_pthread_stub.c"
 # target_app y test_fd llaman a ckpt_dump() (src/dumper.c + dumper_asm.S enlazados dentro del PIE)
 gcc $CFL -fPIE -pie -fno-stack-protector -fno-builtin -o target_app \
@@ -47,6 +55,9 @@ restore() {    # restore <loader> <ckpt> [args]: program stdout
     timeout 60 setarch -R "$REPO/build/$ld" "$ck" "$@" 2> "$ck.restore.log"
 }
 
+# ms that a program takes on this machine: the dump must fall before it ends
+duration() { local t0; t0=$(date +%s%N); "$@" > /dev/null; echo $(( ($(date +%s%N) - t0) / 1000000 )); }
+
 echo "=== target_app (PIE, ckpt_dump) ==="
 gen -w -o t.ckpt -- ./target_app "$WORK/t.ckpt"
 ref=$(grep -o 'checksum=0x[0-9a-f]*' t.ckpt.log | tail -1)
@@ -59,21 +70,65 @@ echo "=== test_fd ==="
 "$HERE/run_test.sh" > fd.log 2>&1 && ok "test_fd" || { ko "test_fd"; tail -5 fd.log; }
 
 echo "=== red zone ($N runs) ==="
+dur=$(duration ./test_redzone)
 for i in $(seq 1 "$N"); do
-    gen -t $((150000000 + i * 37000000)) -o rz.ckpt -- ./test_redzone || { ko "redzone run $i: no checkpoint"; continue; }
+    gen -t $(( dur * 1000 * (200 + 550 * i / N) )) -o rz.ckpt -- ./test_redzone || { ko "redzone run $i: no checkpoint"; continue; }
     out=$(restore loader_pie rz.ckpt)
     if [[ "$out" == *"REDZONE OK"* && "$out" != *CORRUPT* ]]; then ok "redzone run $i"
     else ko "redzone run $i: '$(echo "$out" | tail -1)'"; fi
 done
 
 echo "=== signal inside malloc ($N runs) ==="
+dur=$(duration ./test_signal_malloc)
 for i in $(seq 1 "$N"); do
     # gen_ckpt fails (timeout) if the dump deadlocks inside malloc
-    gen --timeout 20 -t $(( (RANDOM % 700 + 50) * 1000000 )) -o m.ckpt -- ./test_signal_malloc \
+    gen --timeout 20 -t $(( (RANDOM % (dur * 6 / 10) + dur / 10) * 1000000 )) -o m.ckpt -- ./test_signal_malloc \
         || { ko "malloc run $i: no checkpoint (deadlock?)"; continue; }
     out=$(restore loader_pie m.ckpt)
     [[ "$out" == *"MALLOC OK"* ]] && ok "malloc run $i" || ko "malloc run $i: '$(echo "$out" | tail -1)'"
 done
+
+echo "=== several threads ($N runs of each) ==="
+export OMP_NUM_THREADS=4
+threads_run() {    # threads_run <name> <max ms> <threads (regex)> <expected text> <command...>
+    local name=$1 max=$2 nthr=$3 want=$4 i ms out; shift 4
+    for i in $(seq 1 "$N"); do
+        ms=$(( RANDOM % max + 20 ))
+        gen --timeout 20 -t ${ms}000000 -o th.ckpt -- "$@" || { ko "$name run $i ($ms ms): no checkpoint"; continue; }
+        grep -q "^--- HILOS ($nthr) ---" th.ckpt.inspect || { ko "$name run $i ($ms ms): not $nthr threads"; continue; }
+        out=$(restore loader_pie th.ckpt)
+        [[ "$out" == *"$want"* ]] && ok "$name run $i ($ms ms)" || ko "$name run $i ($ms ms): '$(echo "$out" | tail -1)'"
+    done
+}
+threads_run sync 900 4 "FIN fallos=0" ./test_threads sync 4 1000000
+# join creates and joins its threads in rounds: between two there are fewer
+threads_run join 60 "[234]" "FIN fallos=0" ./test_threads join 4 100000000
+threads_run mp   250 4 "FIN fallos=0" ./test_threads mp 4 20000000
+threads_run omp  150 4 "$(./test_omp 400)" ./test_omp 400
+
+echo "=== dump at an address (no perf), hooked instruction emulated ==="
+offset() { nm "$1" | awk -v s="$2" '$3 == s {sub(/^0+/, "", $1); print "0x" $1}'; }
+for l in e_nop e_push e_push12 e_call e_jz e_jg32 e_jmp e_ret e_jnz; do
+    o=$(offset test_emul $l)
+    # -w: the program goes on after the dump, so its own result is checked too
+    gen -w --timeout 20 -a "+$o:55555" -o e.ckpt -- ./test_emul || { ko "at_addr $l: no checkpoint"; continue; }
+    out=$(restore loader_pie e.ckpt)
+    [[ "$(cat e.ckpt.stdout)" == *"EMUL OK"* && "$out" == *"EMUL OK"* ]] && ok "at_addr $l" || ko "at_addr $l: '$(tail -1 e.ckpt.stdout)' / '$out'"
+done
+o=$(offset test_emul e_nop)
+gen --timeout 20 -a "+$o:80000" -o e.ckpt -- ./test_emul && ok "at_addr: last execution (80000)" || ko "at_addr: 80000 does not fire"
+"$GEN" -a "+$o:80001" -o e.ckpt -- ./test_emul > /dev/null 2>&1 && ko "at_addr: 80001 fires" || ok "at_addr: 80001 does not fire"
+
+echo "=== trigger after N instructions without perf (insts2addr) ==="
+if [ -x "${DYNAMORIO_HOME:-}/bin64/drrun" ]; then
+    # test_count runs 600000 instructions per iteration
+    a=$("$REPO/tools/insts2addr/insts2addr.sh" -n 1000000000 -- ./test_count 2> i2a.err); it=${a##*:}
+    [ -n "$a" ] && [ "$it" -ge 1665 ] && [ "$it" -le 1668 ] && ok "insts2addr count ($a)" || ko "insts2addr count: '$a' $(tail -1 i2a.err)"
+    gen -a "$a" -o c.ckpt -- ./test_count && out=$(restore loader_pie c.ckpt)
+    [[ "$out" == *"FINAL 800000000"* ]] && ok "insts2addr restored" || ko "insts2addr restore: '$out'"
+else
+    echo "  SKIP  DYNAMORIO_HOME not set"
+fi
 
 echo "=== vdso ==="
 gen -t 300000000 -o v.ckpt -- ./test_vdso || ko "vdso: no checkpoint"

@@ -137,7 +137,7 @@ void ckpt_regs_from_ucontext(ckpt_regs_t *regs, const void *ctx)
     regs->r10 = (uint64_t)g[REG_R10]; regs->r11 = (uint64_t)g[REG_R11];
     regs->r12 = (uint64_t)g[REG_R12]; regs->r13 = (uint64_t)g[REG_R13];
     regs->r14 = (uint64_t)g[REG_R14]; regs->r15 = (uint64_t)g[REG_R15];
-    regs->rip = (uint64_t)g[REG_RIP]; regs->rflags = (uint64_t)g[REG_EFL];
+    regs->rip = (uint64_t)g[REG_RIP]; regs->rflags = (uint64_t)g[REG_EFL] & ~0x100ULL; /* no TF */
     regs->cs  = (uint64_t) g[REG_CSGSFS]        & 0xFFFF;
     regs->gs  = (uint64_t)(g[REG_CSGSFS] >> 16) & 0xFFFF;
     regs->fs  = (uint64_t)(g[REG_CSGSFS] >> 32) & 0xFFFF;

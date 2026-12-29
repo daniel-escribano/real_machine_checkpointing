@@ -22,6 +22,14 @@
  *          LD_PRELOAD=./build/libckpt.so ./your_app
  *      CKPT_AT_SYMBOL_CALL defaults to 1 (first call).
  *
+ *   5. Address and count (CKPT_AT_ADDR=[object]+0xOFFSET:N): fires when the
+ *      instruction at OFFSET of the object (empty = the executable) is about
+ *      to execute for the Nth time, adding up all threads. It is the way to
+ *      dump after a number of instructions where perf is not allowed:
+ *      tools/insts2addr finds the pair (OFFSET, N) with a software counter.
+ *        CKPT_OUTPUT=dump.ckpt CKPT_AT_ADDR=+0x1a2b:350 \
+ *          LD_PRELOAD=./build/libckpt.so ./your_app
+ *
  *   4. Instruction count (CKPT_AFTER_INSTS user-space instructions retired by
  *      the main thread since the library is loaded): a perf_event counter that
  *      sends SIGUSR1 to that thread on overflow. Needs perf_event_paranoid <= 2.
@@ -74,9 +82,10 @@ static int         g_insts_fd    = -1;  /* perf counter of CKPT_AFTER_INSTS */
 /* --- Symbol-hook state -------------------------------------------- */
 static char    g_sym_name[256]  = {0};  /* CKPT_AT_SYMBOL value       */
 static void   *g_sym_addr       = NULL; /* resolved address            */
-static uint8_t g_sym_orig[1]    = {0};  /* saved first byte (for INT3) */
-static atomic_int g_sym_call_count = 0; /* how many times hook fired   */
-static int     g_sym_target_call = 1;   /* CKPT_AT_SYMBOL_CALL value   */
+static uint8_t g_sym_orig[16]   = {0};  /* original code (byte 0 becomes INT3) */
+static atomic_ulong g_sym_call_count = 0; /* how many times hook fired */
+static uint64_t g_sym_target_call = 1;  /* CKPT_AT_SYMBOL_CALL value   */
+static const char *g_at_addr    = NULL; /* CKPT_AT_ADDR value          */
 
 /* ------------------------------------------------------------------ */
 /*  Helpers: make a page (un)writable                                   */
@@ -137,17 +146,91 @@ static void sigusr1_handler(int sig, siginfo_t *info, void *ctx)
 }
 
 /* ------------------------------------------------------------------ */
+/*  Emulation of the instruction under the INT3                         */
+/*                                                                      */
+/*  Putting the original byte back to step over it would open a window  */
+/*  in which other threads run through without being counted, and costs */
+/*  a second trap. Instead the handler does what the instruction does.  */
+/*  Covers what starts a function or ends a basic block: endbr64, push, */
+/*  nop, direct jumps and calls, ret.                                   */
+/* ------------------------------------------------------------------ */
+static int cond_true(unsigned cc, uint64_t fl)
+{
+    int cf = fl & 1, pf = (fl >> 2) & 1, zf = (fl >> 6) & 1, sf = (fl >> 7) & 1, of = (fl >> 11) & 1, t;
+    switch (cc >> 1) {
+        case 0:  t = of; break;
+        case 1:  t = cf; break;
+        case 2:  t = zf; break;
+        case 3:  t = cf | zf; break;
+        case 4:  t = sf; break;
+        case 5:  t = pf; break;
+        case 6:  t = sf != of; break;
+        default: t = zf | (sf != of); break;
+    }
+    return (cc & 1) ? !t : t;
+}
+
+/* Execute the instruction b (original bytes) that lives at pc on the state g.
+ * Returns 0, touching nothing, if it is not one of the supported ones.
+ * g = NULL only asks whether it is supported. */
+static int emulate(const uint8_t *b, uint64_t pc, greg_t *g)
+{
+    static const int regs[16] = { REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
+                                  REG_R8, REG_R9, REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15 };
+    enum { NOP, PUSH, JCC, JMP, CALL, RET } op;
+    unsigned len, arg = 0;
+    int64_t rel = 0;
+    int32_t r32;
+    if (b[0] == 0xf3 && b[1] == 0x0f && b[2] == 0x1e && b[3] == 0xfa) { op = NOP; len = 4; }      /* endbr64 */
+    else if (b[0] == 0x90) { op = NOP; len = 1; }
+    else if (b[0] >= 0x50 && b[0] <= 0x57) { op = PUSH; len = 1; arg = b[0] - 0x50; }
+    else if (b[0] == 0x41 && b[1] >= 0x50 && b[1] <= 0x57) { op = PUSH; len = 2; arg = 8 + b[1] - 0x50; }
+    else if (b[0] >= 0x70 && b[0] <= 0x7f) { op = JCC; len = 2; arg = b[0] & 15; rel = (int8_t)b[1]; }
+    else if (b[0] == 0x0f && b[1] >= 0x80 && b[1] <= 0x8f) { op = JCC; len = 6; arg = b[1] & 15; memcpy(&r32, b + 2, 4); rel = r32; }
+    else if (b[0] == 0xeb) { op = JMP; len = 2; rel = (int8_t)b[1]; }
+    else if (b[0] == 0xe9) { op = JMP; len = 5; memcpy(&r32, b + 1, 4); rel = r32; }
+    else if (b[0] == 0xe8) { op = CALL; len = 5; memcpy(&r32, b + 1, 4); rel = r32; }
+    else if (b[0] == 0xc3) { op = RET; len = 1; }
+    else if (b[0] == 0xf3 && b[1] == 0xc3) { op = RET; len = 2; }
+    else return 0;
+    if (!g) return 1;
+
+    uint64_t next = pc + len;
+    /* The signal frame is below the 128-byte red zone: writing at rsp-8 is safe */
+    if (op == PUSH || op == CALL) {
+        uint64_t v = op == CALL ? next : (uint64_t)g[regs[arg]];
+        g[REG_RSP] -= 8;
+        *(uint64_t *)(uintptr_t)g[REG_RSP] = v;
+    }
+    if (op == JMP || op == CALL || (op == JCC && cond_true(arg, (uint64_t)g[REG_EFL]))) next += (uint64_t)rel;
+    if (op == RET) {
+        next = *(uint64_t *)(uintptr_t)g[REG_RSP];
+        g[REG_RSP] += 8;
+    }
+    g[REG_RIP] = (greg_t)next;
+    return 1;
+}
+
+static void set_code_byte(uint8_t v)
+{
+    page_set_writable(g_sym_addr, 1);
+    *(volatile uint8_t *)g_sym_addr = v;
+    page_set_writable(g_sym_addr, 0);
+}
+
+/* ------------------------------------------------------------------ */
 /*  SIGTRAP handler -- fired by INT3 at the hooked symbol               */
 /*                                                                      */
 /*  INT3 is a 1-byte instruction (0xCC).  When it executes, the CPU    */
 /*  pushes RIP pointing to the NEXT byte, so we subtract 1 to get the  */
 /*  true start of the hooked function.                                  */
 /*                                                                      */
-/*  On each call:                                                       */
+/*  On each call (from any thread):                                     */
 /*    - increment call counter                                           */
-/*    - if counter < target: re-arm INT3 and continue                   */
-/*    - if counter == target: dump checkpoint, restore original byte,   */
-/*      and continue (function runs normally after the handler returns) */
+/*    - if counter == target: restore the original byte, dump and        */
+/*      continue (the code runs normally after the handler returns)     */
+/*    - otherwise: emulate the instruction and continue. If it cannot be */
+/*      emulated, step over it and re-arm (see below)                   */
 /* ------------------------------------------------------------------ */
 static void sigtrap_handler(int sig, siginfo_t *info, void *ctx)
 {
@@ -167,16 +250,12 @@ static void sigtrap_handler(int sig, siginfo_t *info, void *ctx)
         return;
     }
 
-    int call_no = atomic_fetch_add(&g_sym_call_count, 1) + 1;
-    CKPT_INFO("Symbol '%s' call #%d (target=%d)",
-             g_sym_name, call_no, g_sym_target_call);
+    uint64_t call_no = atomic_fetch_add(&g_sym_call_count, 1) + 1;
+    if (call_no != g_sym_target_call && emulate(g_sym_orig, bp_addr, uc->uc_mcontext.gregs))
+        return;
 
-    /* Always restore the original byte first so the function can run */
-    page_set_writable(g_sym_addr, 1);
-    *(uint8_t *)g_sym_addr = g_sym_orig[0];
-    page_set_writable(g_sym_addr, 0);
-
-    /* Rewind RIP back to the start of the function */
+    /* Rewind RIP back to the hooked instruction, with its original byte */
+    set_code_byte(g_sym_orig[0]);
     uc->uc_mcontext.gregs[REG_RIP] = (greg_t)bp_addr;
 
     if (call_no < g_sym_target_call) {
@@ -184,10 +263,11 @@ static void sigtrap_handler(int sig, siginfo_t *info, void *ctx)
          * We use TF (Trap Flag, bit 8 of RFLAGS) to single-step over the
          * first instruction, then reinstall INT3 in the SIGTRAP that fires. */
         uc->uc_mcontext.gregs[REG_EFL] |= (1 << 8); /* set TF */
-        /* g_sym_call_count already incremented; sigtrap will re-arm */
         return;
     }
+    if (call_no > g_sym_target_call) return;    /* another thread is dumping */
 
+    CKPT_INFO("'%s' reached %lu times", g_sym_name, (unsigned long)call_no);
     /* This IS the target call -- dump checkpoint */
     do_dump_from_ucontext(uc);
     /* Return: kernel restores regs from ucontext, execution continues at
@@ -198,7 +278,7 @@ static void sigtrap_handler(int sig, siginfo_t *info, void *ctx)
 /*  Single-step SIGTRAP re-arm handler                                  */
 /*  After TF fires we reinstall INT3 and clear TF.                      */
 /* ------------------------------------------------------------------ */
-static int g_rearm_pending = 0;
+static __thread int g_rearm_pending __attribute__((tls_model("initial-exec"))) = 0;
 
 static void sigtrap_rearm_or_hook(int sig, siginfo_t *info, void *ctx)
 {
@@ -209,9 +289,7 @@ static void sigtrap_rearm_or_hook(int sig, siginfo_t *info, void *ctx)
         g_rearm_pending = 0;
         uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)(1 << 8); /* clear TF */
 
-        page_set_writable(g_sym_addr, 1);
-        *(uint8_t *)g_sym_addr = 0xCC;
-        page_set_writable(g_sym_addr, 0);
+        if (atomic_load(&g_sym_call_count) < g_sym_target_call) set_code_byte(0xCC);
         errno = local_errno;
         return;
     }
@@ -372,19 +450,70 @@ static void *resolve_symbol(const char *name)
 /* ------------------------------------------------------------------ */
 /*  Install INT3 breakpoint at the resolved symbol address              */
 /* ------------------------------------------------------------------ */
+/* Address of offset `off` inside the executable segment of `object` (path
+ * ending; "" = the executable, always the first one listed). NULL if none. */
+struct obj_query { const char *object; uint64_t off; void *addr; int index; };
+static int find_object(struct dl_phdr_info *info, size_t size, void *data)
+{
+    (void)size;
+    struct obj_query *q = data;
+    int first = q->index++ == 0;
+    size_t ln = strlen(info->dlpi_name), lo = strlen(q->object);
+    if (lo == 0 ? !first : (ln < lo || strcmp(info->dlpi_name + ln - lo, q->object) != 0)) return 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X) &&
+            q->off >= ph->p_vaddr && q->off < ph->p_vaddr + ph->p_filesz)
+            q->addr = (void *)(info->dlpi_addr + q->off);
+    }
+    return 1;
+}
+
+/* CKPT_AT_ADDR=[object]+0xOFFSET:N, OFFSET = ELF virtual address (what objdump
+ * shows). Fatal if wrong: it was asked for and would never fire. */
+static void parse_at_addr(void)
+{
+    static char object[512];
+    const char *plus = strrchr(g_at_addr, '+');
+    char *end = NULL;
+    struct obj_query q = { object, 0, NULL, 0 };
+    if (plus && (size_t)(plus - g_at_addr) < sizeof(object)) {
+        memcpy(object, g_at_addr, (size_t)(plus - g_at_addr));
+        q.off = strtoull(plus + 1, &end, 16);
+        if (end != plus + 1 && *end == ':') g_sym_target_call = strtoull(end + 1, &end, 10);
+        else end = NULL;
+    }
+    if (!end || *end || g_sym_target_call < 1) {
+        CKPT_FATAL("CKPT_AT_ADDR=%s: expected [object]+0xOFFSET:N", g_at_addr);
+        _exit(1);
+    }
+    dl_iterate_phdr(find_object, &q);
+    if (!q.addr) {
+        CKPT_FATAL("CKPT_AT_ADDR=%s: not in the code of that object", g_at_addr);
+        _exit(1);
+    }
+    g_sym_addr = q.addr;
+    strncpy(g_sym_name, g_at_addr, sizeof(g_sym_name) - 1);
+}
+
 static void install_symbol_hook(void)
 {
-    g_sym_addr = resolve_symbol(g_sym_name);
+    if (g_at_addr) parse_at_addr();
+    else g_sym_addr = resolve_symbol(g_sym_name);
     if (!g_sym_addr) {
         CKPT_WARN("symbol '%s' not found", g_sym_name);
         return;
     }
 
-    CKPT_INFO("Hooking '%s' @ %p (will fire on call #%d)",
-            g_sym_name, g_sym_addr, g_sym_target_call);
+    CKPT_INFO("Hooking '%s' @ %p (will fire on call #%lu)",
+            g_sym_name, g_sym_addr, (unsigned long)g_sym_target_call);
 
-    /* Save original first byte */
-    g_sym_orig[0] = *(uint8_t *)g_sym_addr;
+    /* Save the original code */
+    size_t in_page = (size_t)getpagesize() - ((uintptr_t)g_sym_addr & (uintptr_t)(getpagesize() - 1));
+    memcpy(g_sym_orig, g_sym_addr, in_page < sizeof(g_sym_orig) ? in_page : sizeof(g_sym_orig));
+    if (!emulate(g_sym_orig, 0, NULL) && g_sym_target_call > 1)
+        CKPT_WARN("the instruction at %p is single-stepped: with several threads some executions may not be counted",
+                  g_sym_addr);
 
     /* Install SIGTRAP handler */
     struct sigaction sa = {0};
@@ -393,10 +522,7 @@ static void install_symbol_hook(void)
     sigfillset(&sa.sa_mask);     /* another dump must not stop a thread inside the handler */
     sigaction(SIGTRAP, &sa, NULL);
 
-    /* Write INT3 */
-    page_set_writable(g_sym_addr, 1);
-    *(uint8_t *)g_sym_addr = 0xCC;
-    page_set_writable(g_sym_addr, 0);
+    set_code_byte(0xCC);
 
     CKPT_INFO("INT3 installed at %p (orig byte=0x%02x)",
             g_sym_addr, g_sym_orig[0]);
@@ -521,9 +647,11 @@ static void libckpt_init(void)
     if (sym_str) {
         strncpy(g_sym_name, sym_str, sizeof(g_sym_name) - 1);
         const char *call_str = getenv("CKPT_AT_SYMBOL_CALL");
-        g_sym_target_call = call_str ? (int)strtol(call_str, NULL, 10) : 1;
-        if (g_sym_target_call < 1) g_sym_target_call = 1;
+        long n = call_str ? strtol(call_str, NULL, 10) : 1;
+        g_sym_target_call = n < 1 ? 1 : (uint64_t)n;
     }
+
+    g_at_addr = getenv("CKPT_AT_ADDR");
 
     /* Install SIGUSR1 handler (always available) */
     struct sigaction sa = {0};
@@ -532,14 +660,14 @@ static void libckpt_init(void)
     sigfillset(&sa.sa_mask);     /* another dump must not stop a thread inside the handler */
     sigaction(SIGUSR1, &sa, NULL);
 
-    CKPT_INFO("Initialized. Output=%s  AfterNs=%lu  Symbol=%s(call#%d)",
+    CKPT_INFO("Initialized. Output=%s  AfterNs=%lu  Symbol=%s(call#%lu)",
             g_output_path, (unsigned long)g_after_ns,
-            g_sym_name[0] ? g_sym_name : "(none)", g_sym_target_call);
+            g_sym_name[0] ? g_sym_name : "(none)", (unsigned long)g_sym_target_call);
     CKPT_INFO("PID=%d  send SIGUSR1 to trigger manually.",
             (int)getpid());
 
     /* Install symbol hook if requested */
-    if (g_sym_name[0])
+    if (g_sym_name[0] || g_at_addr)
         install_symbol_hook();
 
     /* Arm the one-shot POSIX timer if requested */

@@ -23,7 +23,7 @@ ese modo se retiró y el último commit que lo tiene es `5d852186`.
   ────────────                                   ───────
   benchmark
      │ LD_PRELOAD=libckpt.so
-     │ (SIGUSR1 | CKPT_AFTER_NS | CKPT_AT_SYMBOL)
+     │ (SIGUSR1 | CKPT_AFTER_NS | CKPT_AT_SYMBOL | CKPT_AT_ADDR)
      ▼
   dumper: /proc/self/maps + ucontext ──► .ckpt ─┬─► gem5: instala regiones, FDs y
                                                 │   registros en initState(); el primer
@@ -103,6 +103,8 @@ Por debajo usa las variables de `libckpt.so`:
 | `CKPT_AFTER_NS` | Vuelca tras N nanosegundos de ejecución (`-t`) |
 | `CKPT_AT_SYMBOL` | Vuelca al llamar a una función (breakpoint INT3, con parser ELF propio para binarios PIE) (`-s`) |
 | `CKPT_AT_SYMBOL_CALL` | Espera a la N-ésima invocación (por defecto 1) (`-s SIM:N`) |
+| `CKPT_AT_ADDR` | `[OBJ]+0xDESPL:N`: vuelca justo antes de que esa instrucción se ejecute por N-ésima vez, sumando todos los hilos (`-a`) |
+| `CKPT_AFTER_INSTS` | Vuelca tras N instrucciones del hilo principal, con perf (`-n`) |
 
 Sin ninguna de ellas, espera un `SIGUSR1`.
 
@@ -124,6 +126,24 @@ Deja en altek `~/checkpoints/dump_<b>.ckpt`, el directorio de ejecución del
 benchmark en `~/spec_cpu_2017/...` y un `dump_<b>.ckpt.remap` con la
 traducción de rutas PC -> altek, que `run_mixed.sh` y `run_st_timing.sh`
 aplican solos.
+
+#### Volcar tras N instrucciones
+
+- **Con perf** (`-n N`): sin sudo solo si `perf_event_paranoid` <= 2. Cuenta el hilo principal. En una CPU híbrida, `gen_ckpt.sh` usa solo los núcleos P, que son los que cuentan.
+- **Sin perf ni sudo** (`-a`), en dos pasos. El primero cuenta por software con DynamoRIO (se descomprime, no se instala) y busca una instrucción que se ejecute poco:
+
+```bash
+export DYNAMORIO_HOME=/ruta/a/DynamoRIO-Linux-11.92.20811
+A=$(tools/insts2addr/insts2addr.sh -n 5000000000 -- ./app args)      # p. ej. +0x1158:1667
+launch_scripts/gen_ckpt.sh -a "$A" -o dump.ckpt -- ./app args        # nativo; el par se puede reutilizar
+```
+
+El punto queda algo después de N (lo dice en stderr). Hay que usar el mismo binario, máquina, entrada y número de hilos. Con varios hilos se suman todos, y la cuenta varía de una ejecución a otra.
+
+#### Programas con varios hilos
+
+Se capturan todos sin opciones. El hilo que vuelca para a los demás con `SIGRTMAX-1`, y el fichero pasa a la versión 3 (`src/checkpoint.h`), con un bloque de hilos al final; con un solo hilo sigue siendo la 2.
+Límites: el hilo principal debe seguir vivo, y ningún hilo puede tener bloqueada esa señal. **gem5 aún no lee la versión 3** (la rechaza); se restauran con `build/loader_pie`.
 
 ### 3. Probar la restauración en la máquina real
 
