@@ -35,6 +35,10 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <signal.h>
+#include <time.h>
+#include <ucontext.h>
+#include <sys/prctl.h>
 #include <asm/prctl.h>
 
 #include "checkpoint.h"
@@ -82,6 +86,195 @@ static int write_all(int fd, const void *buf, size_t n)
 }
 
 /* ------------------------------------------------------------------ */
+/*  Stopping the other threads                                          */
+/*                                                                      */
+/*  The dumping thread signals every other task of /proc/self/task.     */
+/*  Each one stores its interrupted registers in a slot and waits in    */
+/*  the handler until the dump is over, so the image is consistent. The */
+/*  handler runs below the red zone of the interrupted stack and uses   */
+/*  only raw syscalls (it must not touch errno, which is in the image). */
+/* ------------------------------------------------------------------ */
+#ifndef PR_GET_TID_ADDRESS
+#define PR_GET_TID_ADDRESS 40
+#endif
+#define MAX_THREADS     256
+#define STOP_SIGNAL     (SIGRTMAX - 1)
+#define STOP_TIMEOUT_MS 10000
+
+typedef struct {
+    int           ready;        /* 1 = th is valid and the thread waits */
+    ckpt_thread_t th;
+} stop_slot_t;
+
+static stop_slot_t   g_slots[MAX_THREADS];
+static int           g_signalled[MAX_THREADS];   /* tid of each slot, -1 = exited */
+static int           g_num_slots;
+static int           g_release;                  /* futex: 1 = go on */
+static int           g_busy;                     /* a dump is in progress */
+
+static long raw_syscall(long nr, long a, long b, long c, long d, long e, long f)
+{
+    register long r10 __asm__("r10") = d;
+    register long r8  __asm__("r8")  = e;
+    register long r9  __asm__("r9")  = f;
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret)
+                     : "a"(nr), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+
+void ckpt_regs_from_ucontext(ckpt_regs_t *regs, const void *ctx)
+{
+    const ucontext_t *uc = ctx;
+    const greg_t *g = uc->uc_mcontext.gregs;
+    memset(regs, 0, sizeof(*regs));
+    regs->rax = (uint64_t)g[REG_RAX]; regs->rbx = (uint64_t)g[REG_RBX];
+    regs->rcx = (uint64_t)g[REG_RCX]; regs->rdx = (uint64_t)g[REG_RDX];
+    regs->rsi = (uint64_t)g[REG_RSI]; regs->rdi = (uint64_t)g[REG_RDI];
+    regs->rbp = (uint64_t)g[REG_RBP]; regs->rsp = (uint64_t)g[REG_RSP];
+    regs->r8  = (uint64_t)g[REG_R8];  regs->r9  = (uint64_t)g[REG_R9];
+    regs->r10 = (uint64_t)g[REG_R10]; regs->r11 = (uint64_t)g[REG_R11];
+    regs->r12 = (uint64_t)g[REG_R12]; regs->r13 = (uint64_t)g[REG_R13];
+    regs->r14 = (uint64_t)g[REG_R14]; regs->r15 = (uint64_t)g[REG_R15];
+    regs->rip = (uint64_t)g[REG_RIP]; regs->rflags = (uint64_t)g[REG_EFL];
+    regs->cs  = (uint64_t) g[REG_CSGSFS]        & 0xFFFF;
+    regs->gs  = (uint64_t)(g[REG_CSGSFS] >> 16) & 0xFFFF;
+    regs->fs  = (uint64_t)(g[REG_CSGSFS] >> 32) & 0xFFFF;
+    raw_syscall(SYS_arch_prctl, ARCH_GET_FS, (long)&regs->fs_base, 0, 0, 0, 0);
+    raw_syscall(SYS_arch_prctl, ARCH_GET_GS, (long)&regs->gs_base, 0, 0, 0, 0);
+    if (uc->uc_mcontext.fpregs) {
+        /* legacy FXSAVE area of the xsave frame (512 bytes) */
+        regs->fpregs_size = sizeof(struct _libc_fpstate);
+        memcpy(regs->fpregs, uc->uc_mcontext.fpregs, regs->fpregs_size);
+    }
+}
+
+static uint64_t get_clear_tid(void)
+{
+    uint64_t addr = 0;
+    /* needs CONFIG_CHECKPOINT_RESTORE; 0 (no wake at exit) if missing */
+    if (raw_syscall(SYS_prctl, PR_GET_TID_ADDRESS, (long)&addr, 0, 0, 0, 0) != 0) return 0;
+    return addr;
+}
+
+static void stop_handler(int sig, siginfo_t *info, void *ctx)
+{
+    (void)sig; (void)info;
+    int tid = (int)raw_syscall(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    int n = __atomic_load_n(&g_num_slots, __ATOMIC_ACQUIRE);
+    stop_slot_t *s = NULL;
+    for (int i = 0; i < n; i++)
+        if (g_signalled[i] == tid) { s = &g_slots[i]; break; }
+    if (!s) return;                       /* not ours */
+    s->th.tid = tid;
+    s->th.clear_tid = get_clear_tid();
+    ckpt_regs_from_ucontext(&s->th.regs, ctx);
+    __atomic_store_n(&s->ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&g_release, __ATOMIC_ACQUIRE))
+        raw_syscall(SYS_futex, (long)&g_release, 128 /* WAIT|PRIVATE */, 0, 0, 0, 0);
+}
+
+/* State letter of a task ('Z' = exited thread group leader), 0 if gone */
+static char task_state(int tid)
+{
+    char path[64], buf[256];
+    snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    char *p = strrchr(buf, ')');
+    return p && p[1] == ' ' ? p[2] : 0;
+}
+
+/* Signal the tasks not signalled yet. Returns how many, -1 on error. */
+static int signal_new_tasks(int self)
+{
+    static char dents[32768] __attribute__((aligned(8)));
+    struct dent { uint64_t ino; int64_t off; uint16_t len; uint8_t type; char name[]; };
+    int found = 0, pid = getpid();
+    int dir = open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) { CKPT_ERROR("open /proc/self/task: %s", strerror(errno)); return -1; }
+    long n;
+    while ((n = raw_syscall(SYS_getdents64, dir, (long)dents, sizeof(dents), 0, 0, 0)) > 0) {
+        for (long off = 0; off < n; ) {
+            struct dent *d = (struct dent *)(dents + off);
+            off += d->len;
+            int tid = 0, known = 0;
+            for (const char *c = d->name; *c >= '0' && *c <= '9'; c++) tid = tid * 10 + (*c - '0');
+            if (tid == 0 || tid == self) continue;
+            for (int i = 0; i < g_num_slots; i++) known |= g_signalled[i] == tid;
+            if (known) continue;
+            if (tid == pid && task_state(tid) == 'Z') {
+                CKPT_ERROR("the main thread has already exited, cannot checkpoint this process");
+                close(dir);
+                return -1;
+            }
+            if (g_num_slots == MAX_THREADS) {
+                CKPT_ERROR("more than %d threads", MAX_THREADS + 1);
+                close(dir);
+                return -1;
+            }
+            memset(&g_slots[g_num_slots], 0, sizeof(g_slots[0]));
+            g_signalled[g_num_slots] = tid;
+            __atomic_store_n(&g_num_slots, g_num_slots + 1, __ATOMIC_RELEASE);
+            raw_syscall(SYS_tgkill, pid, tid, STOP_SIGNAL, 0, 0, 0);   /* ESRCH: seen below */
+            found++;
+        }
+    }
+    close(dir);
+    if (n < 0) { CKPT_ERROR("getdents64 /proc/self/task: error %ld", -n); return -1; }
+    return found;
+}
+
+/* old = NULL keeps the handler: the signal may still be pending in a thread
+ * that never stopped, and its default action would kill the process. */
+static void release_threads(const struct sigaction *old)
+{
+    __atomic_store_n(&g_release, 1, __ATOMIC_RELEASE);
+    raw_syscall(SYS_futex, (long)&g_release, 129 /* WAKE|PRIVATE */, 0x7fffffff, 0, 0, 0);
+    if (old) sigaction(STOP_SIGNAL, old, NULL);
+}
+
+/* Stop every other thread. Leaves them in g_slots[0..n) (g_signalled = -1 for
+ * those that exited meanwhile) and returns n, or -1 if one cannot be stopped. */
+static int stop_threads(struct sigaction *old)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;    /* RESTART: see ckpt_thread_t */
+    sa.sa_sigaction = stop_handler;
+    sigfillset(&sa.sa_mask);
+    g_num_slots = 0;
+    __atomic_store_n(&g_release, 0, __ATOMIC_RELEASE);
+    if (sigaction(STOP_SIGNAL, &sa, old) != 0) {
+        CKPT_ERROR("sigaction: %s", strerror(errno));
+        return -1;
+    }
+    int self = (int)raw_syscall(SYS_gettid, 0, 0, 0, 0, 0, 0), found, waited = 0;
+    /* A thread not stopped yet may create others: scan until nothing is new */
+    while ((found = signal_new_tasks(self)) > 0) {
+        for (int i = g_num_slots - found; i < g_num_slots; i++) {
+            while (!__atomic_load_n(&g_slots[i].ready, __ATOMIC_ACQUIRE)) {
+                if (task_state(g_signalled[i]) == 0) { g_signalled[i] = -1; break; }  /* exited */
+                if (waited++ >= STOP_TIMEOUT_MS) {
+                    CKPT_ERROR("thread %d does not stop (signal %d blocked?)", g_signalled[i], STOP_SIGNAL);
+                    release_threads(NULL);
+                    return -1;
+                }
+                struct timespec ms = { 0, 1000000 };
+                raw_syscall(SYS_nanosleep, (long)&ms, 0, 0, 0, 0, 0);
+            }
+        }
+    }
+    if (found < 0) { release_threads(NULL); return -1; }
+    return g_num_slots;
+}
+
+/* ------------------------------------------------------------------ */
 /*  errno inside the image                                              */
 /*  The dump itself changes errno (fcntl on closed fds -> EBADF, writes */
 /*  of unreadable pages -> EFAULT) BEFORE the page that holds it (TLS)  */
@@ -89,10 +282,10 @@ static int write_all(int fd, const void *buf, size_t n)
 /*  program's. Overwrite those bytes in the file with the value the     */
 /*  program had when the dump started.                                  */
 /* ------------------------------------------------------------------ */
-static int patch_errno_in_image(int fd, const ckpt_region_t *regions, int n,
-                                int value)
+static int patch_int_in_image(int fd, const ckpt_region_t *regions, int n,
+                              const int *where, int value)
 {
-    uint64_t addr = (uint64_t)(uintptr_t)&errno;   /* this thread's errno */
+    uint64_t addr = (uint64_t)(uintptr_t)where;
     for (int i = 0; i < n; i++) {
         const ckpt_region_t *g = &regions[i];
         if (addr < g->start || addr + sizeof(value) > g->end) continue;
@@ -347,9 +540,29 @@ static int dump_region_data(int fd, ckpt_region_t *reg, uint64_t *cur_off)
 /*  Public API                                                          */
 /* ================================================================== */
 
+static int dump_stopped(const char *path, ckpt_regs_t *r, int num_slots, int local_errno);
+
+/* Stops the other threads, dumps and lets them go on */
 int ckpt_dump_impl(const char *path, ckpt_regs_t *r)
 {
     int local_errno = errno;
+    /* One dump at a time. The one that loses waits here, where the winner can
+     * stop it; its image has g_busy = 0, so it does not wait when restored. */
+    while (__atomic_exchange_n(&g_busy, 1, __ATOMIC_ACQUIRE))
+        raw_syscall(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+    struct sigaction old;
+    int rc = -1, n = stop_threads(&old);
+    if (n >= 0) {
+        rc = dump_stopped(path, r, n, local_errno);
+        release_threads(&old);
+    }
+    __atomic_store_n(&g_busy, 0, __ATOMIC_RELEASE);
+    if (rc == 0) errno = local_errno;
+    return rc;
+}
+
+static int dump_stopped(const char *path, ckpt_regs_t *r, int num_slots, int local_errno)
+{
     CKPT_INFO("Starting dump to: %s", path);
 
     /* 1. Capture ROI entry RIP.
@@ -396,9 +609,34 @@ int ckpt_dump_impl(const char *path, ckpt_regs_t *r)
     hdr.version = CKPT_VERSION;
     hdr.num_regions = (uint32_t)num_regions;
     hdr.num_fds = (uint32_t)num_fds;
-    memcpy(&hdr.regs, r, sizeof(ckpt_regs_t));
-    hdr.roi_entry_rip = r->rip;
-    hdr.stack_va = r->rsp;
+
+    /* The header holds the main thread, whichever took the dump. If it was
+     * another one, the slot of the main thread gets the dumper's state. */
+    static ckpt_regs_t main_regs;
+    memcpy(&main_regs, r, sizeof(main_regs));
+    int self = (int)raw_syscall(SYS_gettid, 0, 0, 0, 0, 0, 0), pid = getpid(), live = 0;
+    uint64_t main_clear = get_clear_tid();
+    for (int i = 0; i < num_slots; i++) {
+        if (g_signalled[i] < 0) continue;
+        live++;
+        if (g_signalled[i] != pid) continue;
+        ckpt_thread_t *t = &g_slots[i].th;
+        uint64_t c = t->clear_tid;
+        memcpy(&main_regs, &t->regs, sizeof(main_regs));
+        memcpy(&t->regs, r, sizeof(t->regs));
+        t->tid = self; t->clear_tid = main_clear;
+        main_clear = c;
+    }
+    memcpy(&hdr.regs, &main_regs, sizeof(main_regs));
+    hdr.roi_entry_rip = main_regs.rip;
+    hdr.stack_va = main_regs.rsp;
+    if (live) {
+        hdr.version = CKPT_VERSION_MT;
+        hdr.num_threads = (uint32_t)live;
+        hdr.main_tid = pid;
+        hdr.main_clear_tid = main_clear;
+    }
+    CKPT_INFO("Threads: %d", live + 1);
 
     if (write_all(fd, &hdr, sizeof(hdr)) < 0) {
         CKPT_ERROR("write header: %s", strerror(errno));
@@ -429,8 +667,26 @@ int ckpt_dump_impl(const char *path, ckpt_regs_t *r)
             goto fail;
         }
     }
-    if (patch_errno_in_image(fd, regions, num_regions, local_errno) < 0)
+    if (patch_int_in_image(fd, regions, num_regions, &errno, local_errno) < 0)
         CKPT_WARN("errno not found in the image, the restored program may see a stale errno");
+    if (patch_int_in_image(fd, regions, num_regions, &g_busy, 0) < 0)
+        CKPT_WARN("dump lock not found in the image");
+
+    /* 5b. Thread block, after the payloads */
+    if (live) {
+        hdr.threads_offset = cur_off;
+        for (int i = 0; i < num_slots; i++) {
+            if (g_signalled[i] < 0) continue;
+            if (write_all(fd, &g_slots[i].th, sizeof(ckpt_thread_t)) < 0) {
+                CKPT_ERROR("write threads: %s", strerror(errno));
+                goto fail;
+            }
+        }
+        if (pwrite(fd, &hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr)) {
+            CKPT_ERROR("pwrite header: %s", strerror(errno));
+            goto fail;
+        }
+    }
 
     /* 6. Patch region descriptors with correct file_offset / data_size.
      * Use pwrite to avoid depending on the fd's current position. */
@@ -459,7 +715,6 @@ int ckpt_dump_impl(const char *path, ckpt_regs_t *r)
 
     CKPT_INFO("Dump complete. ROI RIP=0x%lx, RSP=0x%lx",
              roi_rip, r->rsp);
-    errno = local_errno;
     return 0;
 
 fail:

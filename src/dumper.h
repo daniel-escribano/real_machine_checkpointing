@@ -4,6 +4,8 @@
 #ifndef DUMPER_H
 #define DUMPER_H
 
+#include "checkpoint.h"
+
 /**
  * ckpt_dump() - Capture current process state and write it to a file.
  *
@@ -21,6 +23,10 @@
  *       it again starting at the ROI entry (restore semantics).
  */
 int ckpt_dump(const char *path);
+
+/* Fill regs with the state that a signal handler (its ucontext_t) interrupted.
+ * Async-signal-safe and does not modify errno. */
+void ckpt_regs_from_ucontext(ckpt_regs_t *regs, const void *ucontext);
 
 /* Async-signal-safe logger to stderr (static buffer + write(2)). */
 void ckpt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

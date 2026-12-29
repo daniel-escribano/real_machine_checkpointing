@@ -2,7 +2,7 @@
  * checkpoint.h - Shared protocol between the target application
  *                and the custom loader (checkpoint/restore PoC)
  *
- * Context: gem5 SE mode, static binary, single-thread, ASLR off
+ * Context: gem5 SE mode, x86-64, one or more threads, ASLR off
  * Strategy: Option 2 - Raw memory dump + custom loader
  *
  * The dump file layout is:
@@ -10,6 +10,12 @@
  *   [N x ckpt_region_t]   (region descriptors, N == header.num_regions)
  *   [M x ckpt_fd_t]       (open file descriptors, M == header.num_fds)
  *   [raw bytes for each region, in order]
+ *   [T x ckpt_thread_t]   (T == header.num_threads, at header.threads_offset)
+ *
+ * header.regs is always the main thread (tid == pid). The other threads, if
+ * any, are the T entries of the last block. A checkpoint with T > 0 has
+ * version 3, so that a reader that would silently drop them rejects it;
+ * one-thread checkpoints stay version 2, with the same layout as before.
  */
 
 #ifndef CHECKPOINT_H
@@ -24,6 +30,8 @@
 #define CKPT_MAGIC   0x474D35434B505400ULL  /* "GM5CKPT\0" */
 /* v2: added the FD block (num_fds) and the FPU state (fpregs) */
 #define CKPT_VERSION 2
+/* v3: v2 plus the thread block (num_threads > 0) */
+#define CKPT_VERSION_MT 3
 
 /* ------------------------------------------------------------------ */
 /*  x86-64 general-purpose + special registers                          */
@@ -97,11 +105,33 @@ typedef struct {
     uint64_t     stack_va;       /* the stack VA we saved (for the loader) */
     uint64_t     brk;            /* program break, 0 = not recorded (gem5
                                     then uses the end of the [heap]) */
-    uint8_t      padding[36];    /* reserved, must be zero */
+    uint32_t     num_threads;    /* threads besides the main one (0 in v2) */
+    int32_t      main_tid;       /* host tid of the main thread, v3 only */
+    uint64_t     threads_offset; /* file offset of the thread block, v3 only */
+    uint64_t     main_clear_tid; /* clear_child_tid of the main thread, v3 only */
+    uint8_t      padding[8];     /* reserved, must be zero */
 } ckpt_header_t;
+
+/* ------------------------------------------------------------------ */
+/*  One thread besides the main one                                     */
+/*                                                                      */
+/*  A thread stopped inside a restartable syscall (futex wait of a      */
+/*  mutex, condition variable or join) has rip AT the syscall           */
+/*  instruction and the syscall number in rax: resuming it re-issues    */
+/*  the wait, so no kernel futex queue has to be saved.                 */
+/* ------------------------------------------------------------------ */
+typedef struct {
+    int32_t      tid;            /* host tid (diagnostic) */
+    uint32_t     reserved;
+    uint64_t     clear_tid;      /* clear_child_tid: zeroed and futex-woken
+                                    when the thread exits (pthread_join) */
+    uint8_t      padding[48];
+    ckpt_regs_t  regs;
+} ckpt_thread_t;
 
 /* gem5 (src/sim/rmc_checkpoint.hh) reads and writes this same layout */
 _Static_assert(sizeof(ckpt_header_t) == 4480, "ckpt_header_t layout changed");
+_Static_assert(sizeof(ckpt_thread_t) == 4416, "ckpt_thread_t layout changed");
 
 /* ------------------------------------------------------------------ */
 /*  Convenience: offsets for regions and fds                          */
