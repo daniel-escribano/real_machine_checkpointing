@@ -58,6 +58,12 @@ restore() {    # restore <loader> <ckpt> [args]: program stdout
 # ms that a program takes on this machine: the dump must fall before it ends
 duration() { local t0; t0=$(date +%s%N); "$@" > /dev/null; echo $(( ($(date +%s%N) - t0) / 1000000 )); }
 
+echo "=== size of libckpt.so in memory ==="
+# It is the first library mapped: one page more or less moves all the others,
+# so the new checkpoints would not match the SPEC ones already generated.
+libckpt_size=$(readelf -lW "$REPO/build/libckpt.so" | awk '$1 == "LOAD" {print $3, $6}' | tail -1 | { read -r v m; echo $(( (v + m + 4095) / 4096 )); })
+[ "$libckpt_size" = 182 ] && ok "libckpt.so takes 182 pages" || ko "libckpt.so takes $libckpt_size pages, not 182 (adjust MAPS_BUF_SZ)"
+
 echo "=== target_app (PIE, ckpt_dump) ==="
 gen -w -o t.ckpt -- ./target_app "$WORK/t.ckpt"
 ref=$(grep -o 'checksum=0x[0-9a-f]*' t.ckpt.log | tail -1)

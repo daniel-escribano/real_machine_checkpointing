@@ -106,8 +106,12 @@ typedef struct {
     ckpt_thread_t th;
 } stop_slot_t;
 
-static stop_slot_t   g_slots[MAX_THREADS];
-static int           g_signalled[MAX_THREADS];   /* tid of each slot, -1 = exited */
+/* Reserved with mmap only when there is another thread: as static arrays they
+ * would grow libckpt.so, and that moves every library of a one-thread
+ * checkpoint (libckpt_size in test/run_native_tests.sh). */
+static stop_slot_t  *g_slots;                    /* [MAX_THREADS] */
+static int          *g_signalled;                /* [MAX_THREADS] tid of each slot, -1 = exited */
+#define SLOTS_SZ (MAX_THREADS * (sizeof(stop_slot_t) + sizeof(int)))
 static int           g_num_slots;
 static int           g_release;                  /* futex: 1 = go on */
 static int           g_busy;                     /* a dump is in progress */
@@ -193,7 +197,7 @@ static char task_state(int tid)
 /* Signal the tasks not signalled yet. Returns how many, -1 on error. */
 static int signal_new_tasks(int self)
 {
-    static char dents[32768] __attribute__((aligned(8)));
+    char dents[1024] __attribute__((aligned(8)));
     struct dent { uint64_t ino; int64_t off; uint16_t len; uint8_t type; char name[]; };
     int found = 0, pid = getpid();
     int dir = open("/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -212,6 +216,17 @@ static int signal_new_tasks(int self)
                 CKPT_ERROR("the main thread has already exited, cannot checkpoint this process");
                 close(dir);
                 return -1;
+            }
+            if (!g_slots) {
+                long m = raw_syscall(SYS_mmap, 0, SLOTS_SZ, PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (m < 0) {
+                    CKPT_ERROR("mmap of the thread slots: error %ld", -m);
+                    close(dir);
+                    return -1;
+                }
+                g_signalled = (int *)(m + (long)(MAX_THREADS * sizeof(stop_slot_t)));
+                g_slots = (stop_slot_t *)m;
             }
             if (g_num_slots == MAX_THREADS) {
                 CKPT_ERROR("more than %d threads", MAX_THREADS + 1);
@@ -302,7 +317,7 @@ static int patch_int_in_image(int fd, const ckpt_region_t *regions, int n,
 /* ------------------------------------------------------------------ */
 
 #define MAX_REGIONS   1024
-#define MAPS_BUF_SZ   (512 * 1024)
+#define MAPS_BUF_SZ   (504 * 1024)     /* keeps the size of libckpt.so in memory, see libckpt_size in the tests */
 
 static int parse_maps(ckpt_region_t *regions, int max_regions,
                       uint64_t loader_va_hint)
@@ -612,8 +627,7 @@ static int dump_stopped(const char *path, ckpt_regs_t *r, int num_slots, int loc
 
     /* The header holds the main thread, whichever took the dump. If it was
      * another one, the slot of the main thread gets the dumper's state. */
-    static ckpt_regs_t main_regs;
-    memcpy(&main_regs, r, sizeof(main_regs));
+    memcpy(&hdr.regs, r, sizeof(hdr.regs));
     int self = (int)raw_syscall(SYS_gettid, 0, 0, 0, 0, 0, 0), pid = getpid(), live = 0;
     uint64_t main_clear = get_clear_tid();
     for (int i = 0; i < num_slots; i++) {
@@ -622,21 +636,20 @@ static int dump_stopped(const char *path, ckpt_regs_t *r, int num_slots, int loc
         if (g_signalled[i] != pid) continue;
         ckpt_thread_t *t = &g_slots[i].th;
         uint64_t c = t->clear_tid;
-        memcpy(&main_regs, &t->regs, sizeof(main_regs));
+        memcpy(&hdr.regs, &t->regs, sizeof(hdr.regs));
         memcpy(&t->regs, r, sizeof(t->regs));
         t->tid = self; t->clear_tid = main_clear;
         main_clear = c;
     }
-    memcpy(&hdr.regs, &main_regs, sizeof(main_regs));
-    hdr.roi_entry_rip = main_regs.rip;
-    hdr.stack_va = main_regs.rsp;
+    hdr.roi_entry_rip = hdr.regs.rip;
+    hdr.stack_va = hdr.regs.rsp;
     if (live) {
         hdr.version = CKPT_VERSION_MT;
         hdr.num_threads = (uint32_t)live;
         hdr.main_tid = pid;
         hdr.main_clear_tid = main_clear;
     }
-    CKPT_INFO("Threads: %d", live + 1);
+    if (live) CKPT_INFO("Threads: %d", live + 1);
 
     if (write_all(fd, &hdr, sizeof(hdr)) < 0) {
         CKPT_ERROR("write header: %s", strerror(errno));
