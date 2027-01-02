@@ -1,9 +1,11 @@
 /* hilos.c - prueba de una aplicacion multihilo (pthreads) que comprueba su propio resultado.
  *
- * Uso: hilos <sync|join|mp> <hilos> <vueltas>
+ * Uso: hilos <sync|join|mp|exit> <hilos> <vueltas>
  *   sync  contador atomico, mutex, barrera y variable de condicion. Los hilos NO terminan: main acaba con exit_group
  *         mientras duermen en un futex, asi el fallo conocido del halt en SMT no se mezcla con la sincronizacion.
  *   join  crea y une hilos en rondas: fin de hilos y reutilizacion de sus contextos.
+ *   exit  el principal acaba con exit_group mientras los demas giran escribiendo en memoria; un proceso hijo sigue y hace "join",
+ *         reutilizando los contextos que quedan libres. Necesita un contexto mas que hilos.
  *   mp    orden de memoria (message passing) por parejas de hilos (0->1, 2->3...). El escritor hace X=i; Y=i y el lector
  *         lee Y y luego X: en x86 (TSO) nunca puede ver X < Y. En gem5 los hilos 2k y 2k+1 caen en el mismo nucleo con SMT2.
  * El hilo principal cuenta como uno. Cada fase escribe "<fase> OK" o "<fase> FALLO ..."; al final "FIN fallos=<n>".
@@ -14,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define MAXH 64
 static int nh, fallos;
@@ -119,18 +122,34 @@ static void *h_mp(void *a)
     return NULL;
 }
 
+/* ---- exit ---- */
+static void *h_gira(void *a)
+{
+    volatile long *m = ronda[(long)a];
+    __atomic_add_fetch(&listos, 1, __ATOMIC_SEQ_CST);
+    for (long i = 0;; i++) m[i & 7] = m[(i + 3) & 7] + i;
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
     pthread_t t[MAXH];
     if (argc != 4 || (nh = atoi(argv[2])) < 1 || nh > MAXH || (vueltas = atol(argv[3])) < 10) {
-        fprintf(stderr, "uso: hilos <sync|join|mp> <hilos 1-%d> <vueltas >= 10>\n", MAXH);
+        fprintf(stderr, "uso: hilos <sync|join|mp|exit> <hilos 1-%d> <vueltas >= 10>\n", MAXH);
         return 2;
     }
     if (!strcmp(argv[1], "sync")) {
         pthread_barrier_init(&bar, NULL, nh);
         for (long i = 1; i < nh; i++) crea(&t[i], h_sync, i);
         fases(0);
-    } else if (!strcmp(argv[1], "join")) {
+    } else if (!strcmp(argv[1], "join") || !strcmp(argv[1], "exit")) {
+        if (argv[1][0] == 'e') {
+            for (long i = 1; i < nh; i++) crea(&t[i], h_gira, i);
+            while (__atomic_load_n(&listos, __ATOMIC_ACQUIRE) < nh - 1) ;
+            pid_t hijo = fork();
+            if (hijo < 0) { perror("fork"); return 2; }
+            if (hijo > 0) _exit(0);                 /* exit_group con los demas girando */
+        }
         long reint = 0, s = 0, rondas = 5;
         for (int r = 0; r < rondas; r++) {
             for (long i = 1; i < nh; i++) reint += crea(&t[i], h_join, i);
