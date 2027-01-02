@@ -50,6 +50,9 @@
 # con el seccomp por defecto de Docker). Por defecto es un error: el
 # checkpoint no saldria como los demas.
 #
+# RMC_LIBPATH=DIR: LD_LIBRARY_PATH solo para el programa (maquina con una glibc mas vieja que la de compilacion; el binario
+# debe llevar ya como interprete el ld.so de esa misma glibc).
+#
 # Sale con 0 si el checkpoint es valido, 1 si no.
 set -uo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/_common.sh"
@@ -110,6 +113,7 @@ fi
 # ---- Ejecucion --------------------------------------------------------------
 ENVV=(GLIBC_TUNABLES="$RMC_NOAVX_TUNABLES" LD_BIND_NOW=1
       LD_PRELOAD="$LIBCKPT" CKPT_OUTPUT="$OUT")
+[ -n "${RMC_LIBPATH:-}" ] && ENVV+=(LD_LIBRARY_PATH="$RMC_LIBPATH")
 TRIGGER="manual (ckpt_dump / SIGUSR1)"
 if [ -n "$NS" ]; then
     ENVV+=(CKPT_AFTER_NS="$NS"); TRIGGER="after_ns=$NS"
