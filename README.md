@@ -142,7 +142,7 @@ El punto queda algo después de N (lo dice en stderr). Hay que usar el mismo bin
 
 #### Programas con varios hilos
 
-Se capturan todos sin opciones. El hilo que vuelca para a los demás con `SIGRTMAX-1`, y el fichero pasa a la versión 3 (`src/checkpoint.h`), con un bloque de hilos al final; con un solo hilo sigue siendo la 2.
+Se capturan todos sin opciones. El hilo que vuelca para a los demás con `SIGRTMAX-1`, y el fichero pasa a la versión 3 (`src/checkpoint.h`), con un bloque de hilos al final; con un solo hilo sigue siendo la 2. `tools/ckpt_inspect.py` dice cuántos hilos estaban dormidos en un futex: si son casi todos, el volcado ha caído en una fase en serie o en una espera; para medir, elige otro instante (`-t`) y captura en núcleos iguales (no mezcles P y E).
 Límites: el hilo principal debe seguir vivo, y ningún hilo puede tener bloqueada esa señal. **gem5 aún no lee la versión 3** (la rechaza); se restauran con `build/loader_pie`.
 
 ### 3. Probar la restauración en la máquina real

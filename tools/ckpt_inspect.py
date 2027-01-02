@@ -78,15 +78,27 @@ def main(path, extra_addr=None):
         if nthr == 0 or thr_off + nthr * THREAD_SZ > fsize:
             print("  !! bloque de hilos vacio o fuera del fichero")
             nthr = 0
+
+        def en_futex(rip, rax):
+            """el hilo va a (re)entrar en un futex: dormido al volcar"""
+            for s, e, _, _, fo, ds, _ in regions:
+                if s <= rip and rip + 2 <= s + ds and rax == 202:
+                    f.seek(fo + rip - s)
+                    return f.read(2) == b"\x0f\x05"
+            return False
+        dormidos = 0
         for i in range(nthr):
             f.seek(thr_off + i * THREAD_SZ)
             b = f.read(THREAD_SZ)
             tid, clear = struct.unpack_from("<i4xQ", b, 0)
             v = dict(zip(RNAMES, struct.unpack_from("<26Q", b, 64)))
             print(f"  tid={tid} rip=0x{v['rip']:x} rsp=0x{v['rsp']:x} rax=0x{v['rax']:x} fs_base=0x{v['fs_base']:x} clear_tid=0x{clear:x}")
+            dormidos += en_futex(v["rip"], v["rax"])
             for r in ("rip", "rsp", "fs_base"):
                 if not any(s <= v[r] < e and ds for s, e, _, _, _, ds, _ in regions):
                     print(f"  !! {r} del hilo {tid} no cae en ninguna region volcada")
+        dormidos += en_futex(roi_rip, dict(zip(RNAMES, vals))["rax"])
+        print(f"  dormidos en un futex: {dormidos} de {nthr + 1}")
 
     print("\n--- FDs ---")
     for fd, fl, off, p in fds:
